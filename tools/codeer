@@ -1,0 +1,191 @@
+#!/bin/bash
+#
+# 启动 Codeer（CodeBuddy 等待确认 → 刘海弹卡 → 卡上直接运行/拒绝/选选项 + 账号切换/会话同步/积分看板）
+#
+# 依赖关系：
+#   Codeer 通过 CDP（端口 9224）监视 CodeBuddy CN 的聊天面板，
+#   所以 CodeBuddy 必须带 --remote-debugging-port=9224 启动。
+#   手动重启过 IDE 后端口会丢，用 `codeer --relaunch` 以调试模式重启 CodeBuddy。
+#
+# 用法：
+#   codeer                 # 启动 Codeer（已在运行则提示）
+#   codeer --stop          # 关闭 Codeer
+#   codeer --status        # Codeer 进程 + CDP 端口状态 + 最近日志
+#   codeer --log           # 实时跟踪日志
+#   codeer --relaunch      # 以调试模式重启 CodeBuddy（会关闭并重开 IDE，会话自动恢复）
+#   codeer --rebuild       # 重新编译（改了 Swift 代码后用）并重启 Codeer
+#   codeer --rebuild-app   # 重新生成 .app bundle（Info.plist/binary 变动时）
+#
+# 日志：/tmp/codeer-run.log
+
+set -u
+
+PROJECT_DIR="$HOME/workspace/codeer"
+BIN="$PROJECT_DIR/.build/debug/Codeer"
+APP_DIR="$PROJECT_DIR/.build/debug/Codeer.app"
+APP_BIN="$APP_DIR/Contents/MacOS/Codeer"
+APP_PLIST="$APP_DIR/Contents/Info.plist"
+SOURCE_PLIST="$PROJECT_DIR/Info.plist"
+LOG=/tmp/codeer-run.log
+CDP_PORT=9224
+RELAUNCH_SCRIPT=/tmp/codeer-relaunch.sh
+
+is_running() {
+  pgrep -f "Codeer.app/Contents/MacOS/Codeer" > /dev/null 2>&1
+}
+
+is_cdp_up() {
+  curl --noproxy '*' -s --max-time 2 "http://127.0.0.1:${CDP_PORT}/json/version" 2>/dev/null | grep -q '"Browser"'
+}
+
+# 把裸 binary 包装成 .app bundle，让 NSStatusItem.autosaveName 写进 user defaults。
+# .app 缺失 / binary 比 .app 新 / Info.plist 比 .app 新 → 重建
+make_app() {
+  local need_rebuild=0
+  if [ ! -x "$BIN" ]; then
+    echo "❌ 找不到可执行文件：$BIN" >&2
+    echo "   先编译：cd $PROJECT_DIR && xcrun -sdk macosx26.5 swift build" >&2
+    return 1
+  fi
+  if [ ! -d "$APP_DIR" ] || [ ! -f "$APP_PLIST" ] || [ ! -x "$APP_BIN" ]; then
+    need_rebuild=1
+  elif [ "$BIN" -nt "$APP_BIN" ] || [ "$SOURCE_PLIST" -nt "$APP_PLIST" ]; then
+    need_rebuild=1
+  fi
+  if [ "$need_rebuild" = "1" ]; then
+    mkdir -p "$APP_DIR/Contents/MacOS"
+    cp -f "$SOURCE_PLIST" "$APP_PLIST"
+    cp -f "$BIN" "$APP_BIN"
+    chmod +x "$APP_BIN"
+    echo "🔧 已生成 .app bundle：$APP_DIR"
+  fi
+}
+
+start() {
+  if [ ! -x "$BIN" ]; then
+    echo "❌ 找不到可执行文件：$BIN"
+    echo "   先编译：cd $PROJECT_DIR && xcrun -sdk macosx26.5 swift build"
+    exit 1
+  fi
+
+  make_app || exit 1
+
+  if is_running; then
+    echo "✅ Codeer 已在运行（pid $(pgrep -f "Codeer.app/Contents/MacOS/Codeer")），无需重复启动。"
+    echo "   状态：codeer --status   日志：codeer --log"
+    return 0
+  fi
+
+  if ! is_cdp_up; then
+    echo "⚠️  CodeBuddy CDP 端口 ${CDP_PORT} 不通，Codeer 能启动但连不上 IDE。"
+    echo "    先执行 codeer --relaunch 重启 CodeBuddy（会话自动恢复），或稍后自行重启。"
+  fi
+
+  nohup /usr/bin/open -a "$APP_DIR" --stdout "$LOG" --stderr "$LOG" >/dev/null 2>&1 &
+  echo "正在启动 Codeer（LaunchServices 模式）…"
+  sleep 3
+  if is_running; then
+    echo "✅ Codeer 已启动（pid $(pgrep -f "Codeer.app/Contents/MacOS/Codeer")，菜单栏小鹿 🦌）"
+    echo "   日志：codeer --log"
+  else
+    echo "❌ 启动失败，看日志：tail -20 $LOG"
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+  --stop)
+    if is_running; then
+      # 优先优雅退出：走 NSApplication.terminate，让 NSStatusBar 在退出前把
+      # status item 位置写进 user defaults。pkill 强杀不会触发保存流程。
+      osascript -e 'tell application id "com.codeer.app" to quit' >/dev/null 2>&1
+      for i in $(seq 1 10); do
+        is_running || break
+        sleep 0.5
+      done
+      if is_running; then
+        echo "优雅退出超时，强制结束"
+        pkill -f "Codeer.app/Contents/MacOS/Codeer"
+        sleep 1
+      fi
+      echo "已关闭 Codeer"
+    else
+      echo "Codeer 未在运行"
+    fi
+    exit 0
+    ;;
+  --status)
+    if is_running; then
+      echo "✅ Codeer 正在运行（pid $(pgrep -f "Codeer.app/Contents/MacOS/Codeer"))"
+    else
+      echo "❌ Codeer 未运行（终端执行 codeer 启动）"
+    fi
+    if is_cdp_up; then
+      echo "✅ CodeBuddy CDP 端口 ${CDP_PORT} 正常"
+    else
+      echo "❌ CodeBuddy CDP 端口 ${CDP_PORT} 不通 → Codeer 连不上 IDE"
+      echo "   处理：执行 codeer --relaunch 以调试模式重启 CodeBuddy（会话自动恢复）"
+    fi
+    echo
+    echo "最近日志："
+    tail -5 "$LOG" 2>/dev/null || echo "  （无日志）"
+    exit 0
+    ;;
+  --log)
+    tail -f "$LOG"
+    exit 0
+    ;;
+  --relaunch)
+    cat > "$RELAUNCH_SCRIPT" <<'EOF'
+#!/bin/zsh
+sleep 0.5
+osascript -e 'tell application "CodeBuddy CN" to quit' 2>/dev/null
+sleep 2
+pkill -f "CodeBuddy CN.app/Contents/MacOS/Electron" 2>/dev/null
+sleep 1
+nohup "/Applications/CodeBuddy CN.app/Contents/MacOS/Electron" --remote-debugging-port=9224 --inspect=127.0.0.1:9244 >/dev/null 2>&1 &
+for i in {1..60}; do
+  curl -s -m 1 "http://127.0.0.1:9224/json/version" >/dev/null 2>&1 && exit 0
+  sleep 0.5
+done
+exit 1
+EOF
+    nohup /bin/zsh "$RELAUNCH_SCRIPT" > /tmp/codeer-relaunch.log 2>&1 &
+    echo "正在以调试模式重启 CodeBuddy（约 10 秒，会话自动恢复）…"
+    for i in $(seq 1 40); do
+      sleep 1
+      if is_cdp_up; then
+        echo "✅ CodeBuddy 已带调试端口重启（Codeer 会自动重连）"
+        exit 0
+      fi
+    done
+    echo "⚠️ 40 秒端口仍未就绪，看 /tmp/codeer-relaunch.log"
+    exit 1
+    ;;
+  --rebuild)
+    echo "重新编译 Codeer…"
+    (cd "$PROJECT_DIR" && xcrun -sdk macosx26.5 swift build 2>&1 | grep -E "error|Build complete" | head -5)
+    if is_running; then
+      pkill -f "Codeer.app/Contents/MacOS/Codeer"
+      sleep 1
+    fi
+    start
+    exit 0
+    ;;
+  --rebuild-app)
+    if [ -d "$APP_DIR" ]; then
+      rm -rf "$APP_DIR"
+      echo "已删除旧 .app：$APP_DIR"
+    fi
+    start
+    exit 0
+    ;;
+  "")
+    start
+    exit 0
+    ;;
+  *)
+    echo "未知参数：$1（可用：--stop --status --log --relaunch --rebuild --rebuild-app）"
+    exit 1
+    ;;
+esac

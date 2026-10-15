@@ -116,6 +116,7 @@ Sources/Codeer/
 ├── AXInspector.swift              AX 树遍历（窗口聚焦，v1 遗留）
 ├── WindowFocus.swift              按项目名聚焦对话窗口
 └── DeerPNGAsset.swift             菜单栏图标素材（方块+鹿字镂空 template）
+logo/                              品牌素材（头像 / wordmark，svg + png）
 tools/                             codeer / codebuddy 启动脚本（历史存档）
 python-bak/                        v2 hook 版验证脚本（已归档）
 nudge_hook.py                      v2 的 Stop 钩子脚本（已归档）

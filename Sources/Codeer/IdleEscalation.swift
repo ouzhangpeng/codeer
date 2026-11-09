@@ -84,35 +84,12 @@ enum DangerGuard {
     }
 }
 
-// MARK: - 飞书提醒（走本机 agent-autoloop 中台）
+// MARK: - 飞书提醒（直接走 lark-cli）
 
-/// `POST http://127.0.0.1:3350/v1/tell`，用 config.json 里的 source 密钥：
-/// 只发 fyi 通知卡（桌面 + 飞书），不跑 Agent、不花 token，同一个 key 天然幂等。
-/// 中台密钥每次启动读一次 `~/.agent-autoloop/config.json`，读不到就静默跳过。
+/// 纯文字提醒交给 `FeishuBridge` 直接发，不经过 agent-autoloop 中台。
+/// 同一个幂等键重复调用只会发一条；找不到 lark-cli 时静默跳过。
 enum FeishuNudge {
-    private struct Payload: Encodable {
-        let key: String
-        let text: String
-    }
-
-    private static let endpoint = URL(string: "http://127.0.0.1:3350/v1/tell")!
-    private static let keyLock = NSLock()
-    private static var cachedSourceKey: String?
-
-    static var sourceKey: String? {
-        keyLock.lock()
-        defer { keyLock.unlock() }
-        if let cachedSourceKey { return cachedSourceKey }
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".agent-autoloop/config.json")
-        guard let data = try? Data(contentsOf: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let source = root["source"] as? [String: Any],
-              let key = source["key"] as? String, !key.isEmpty
-        else { return nil }
-        cachedSourceKey = key
-        return key
-    }
+    static var isConfigured: Bool { FeishuBridge.shared.isConfigured }
 
     /// 幂等键：中台只接受 [a-z0-9._-] 且 ≤64 字符。带上卡片出现时间，
     /// 保证「同一条待办消失后再出现」能重新提醒，而同一轮的重复调用不会发两条。
@@ -135,36 +112,7 @@ enum FeishuNudge {
     /// 发一条通知，返回是否成功（--feishu-test 联调用）
     @discardableResult
     static func deliver(key: String, text: String) async -> Bool {
-        guard let token = sourceKey else {
-            NSLog("[Codeer] 飞书提醒跳过：读不到 ~/.agent-autoloop/config.json 的 source.key")
-            return false
-        }
-        guard let body = try? JSONEncoder().encode(Payload(key: key, text: String(text.prefix(4000)))) else {
-            return false
-        }
-        for attempt in 1...2 {
-            var request = URLRequest(url: endpoint)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 4
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.httpBody = body
-            do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if (200..<300).contains(code) {
-                    NSLog("[Codeer] 飞书提醒已发送 key=%@", key)
-                    return true
-                }
-                NSLog("[Codeer] 飞书提醒失败 HTTP %d：%@", code, String(data: data, encoding: .utf8) ?? "")
-                // 4xx 是请求本身的问题（密钥/字段），重试没意义
-                if (400..<500).contains(code) { return false }
-            } catch {
-                NSLog("[Codeer] 飞书提醒失败（第 %d 次）：%@", attempt, error.localizedDescription)
-            }
-            if attempt == 1 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
-        }
-        return false
+        await FeishuBridge.shared.sendText(idempotencyKey: key, text: text)
     }
 }
 

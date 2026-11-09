@@ -35,7 +35,7 @@ final class ApprovalMonitor {
     init(panel: PanelController) {
         self.panel = panel
         // 飞书按钮点击 → 回到这里代点（订阅由 AppDelegate 启动）
-        AutoloopHub.shared.onAnswer = { [weak self] itemId, choice in
+        FeishuBridge.shared.onAnswer = { [weak self] itemId, choice in
             self?.decideRemote(itemId: itemId, choice: choice)
         }
     }
@@ -318,7 +318,7 @@ final class ApprovalMonitor {
         escalatedDangerWarned.formIntersection(live)
         autoRunAttempts = autoRunAttempts.filter { live.contains($0.key) }
         // 待办已经消失（本机点了/自动运行了/IDE 侧自己消失）：顺手结案飞书上那张卡
-        AutoloopHub.shared.resolveMissing(live: live, reason: "已在 Codeer 处理")
+        FeishuBridge.shared.resolveMissing(live: live, reason: "已在 Codeer 处理")
         guard CodeerPrefs.timeoutEscalation else { return }
 
         let now = Date()
@@ -345,7 +345,7 @@ final class ApprovalMonitor {
                     // 能在飞书里点的就用按钮卡，点完从事实流回到这里代点 IDE
                     Task { [weak self] in
                         _ = self
-                        let card = await AutoloopHub.shared.sendAsk(
+                        let card = await FeishuBridge.shared.sendAsk(
                             itemId: item.id,
                             key: FeishuNudge.makeKey(item: item, suffix: "q"),
                             title: EscalationText.askTitle(for: item),

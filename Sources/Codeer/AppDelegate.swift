@@ -58,8 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         self.monitor = monitor
         monitor.start()
-        // 订阅中台事实流：飞书上点了按钮（运行/拒绝/选项）→ 回来代点 IDE
-        AutoloopHub.shared.startStreaming()
+        // 直接监听飞书卡片点击（lark-cli 长连接）：点了按钮 → 回来代点 IDE
+        FeishuBridge.shared.startListening()
 
         // 联调：defaults write com.codeer.app codeer.debug.fakePending -float 5
         // 启动 1.5s 后注入一张假确认卡（5 = 假装 5 秒前就出现了），验证超时升级用

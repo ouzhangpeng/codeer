@@ -184,11 +184,11 @@ if CommandLine.arguments.contains("--escalate-simulate") {
     exit(failed ? 1 : 0)
 }
 
-/// 联调：验证飞书提醒通道（走本机 agent-autoloop 中台 /v1/tell）
+/// 联调：验证飞书提醒通道（直接调本机 lark-cli）
 if CommandLine.arguments.contains("--feishu-test") {
     Task {
-        guard FeishuNudge.sourceKey != nil else {
-            print("FAIL 读不到 ~/.agent-autoloop/config.json 的 source.key")
+        guard FeishuNudge.isConfigured else {
+            print("FAIL 找不到 lark-cli 或取不到本人 open_id（可设 CODEER_LARK_CLI / CODEER_FEISHU_OPEN_ID）")
             exit(2)
         }
         let sample = PendingItem(
@@ -207,8 +207,43 @@ if CommandLine.arguments.contains("--feishu-test") {
             key: "codeer-selftest-\(Int(Date().timeIntervalSince1970))",
             text: text
         )
-        print(ok ? "ok 飞书提醒已发送" : "FAIL 发送失败（看 stderr 日志 / 3350 中台是否在跑）")
+        print(ok ? "ok 飞书提醒已发送" : "FAIL 发送失败（看 stderr 日志 / lark-cli 是否可用）")
         exit(ok ? 0 : 1)
+    }
+    dispatchMain()
+}
+
+/// 联调：验证「发按钮卡 → 飞书里点 → 回调拿到」整条链路（直接走 lark-cli）
+if CommandLine.arguments.contains("--feishu-card-test") {
+    Task {
+        guard FeishuNudge.isConfigured else {
+            print("FAIL 找不到 lark-cli 或取不到本人 open_id（可设 CODEER_LARK_CLI / CODEER_FEISHU_OPEN_ID）")
+            exit(2)
+        }
+        FeishuBridge.shared.onAnswer = { itemId, choice in
+            print("ok 收到点击：item=\(itemId) choice=\(choice)")
+            exit(0)
+        }
+        FeishuBridge.shared.startListening()
+        // 等长连接起来再发卡，避免点了没人接
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        let messageId = await FeishuBridge.shared.sendAsk(
+            itemId: "selftest-card",
+            key: "codeer-cardtest-\(Int(Date().timeIntervalSince1970))",
+            title: "Codeer：按钮卡自检",
+            text: "这是一张自检卡片，点任意按钮即可。",
+            options: ["允许", "拒绝"],
+            recommend: 0
+        )
+        if let messageId {
+            print("ok 卡片已发出（\(messageId)），请在飞书里点一下按钮")
+        } else {
+            print("FAIL 卡片没发出")
+            exit(1)
+        }
+        try? await Task.sleep(nanoseconds: 120_000_000_000)
+        print("FAIL 120 秒内没收到点击")
+        exit(1)
     }
     dispatchMain()
 }

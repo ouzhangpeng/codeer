@@ -62,12 +62,15 @@ CodeBuddy IDE 的 macOS 菜单栏伴生工具：**等待确认时刘海弹卡 + 
 | 多选题、选项 >5、自定义输入 | 只推文字通知 |
 
 - 在飞书点按钮后由 Codeer 代点 IDE，与刘海卡走同一条代点路径
+- 处理完的卡不会变成一句「已处理」：标题、原问题和全部选项都保留，按钮换成 `✓ 你点的那一项（你的选择）`，事后能回看当时在决定什么
 - 本机先处理掉的待办会自动结案，飞书上不留可点按钮
 
 依赖（缺任一项自动退回纯文字通知）：
 
-- 本机 agent-autoloop 中台在跑（`127.0.0.1:3350`），飞书通道长连接已连上
-- `~/.agent-autoloop/rules.json` 里有 `agents.codeer`（`use: "command"`）与 `elsewhere` 任务「Codeer 按钮」
+- 本机装了飞书官方 `lark-cli`（`npm i -g @larksuite/cli`）并已绑定应用，`lark-cli auth status` 能取到本人 open_id
+- 应用后台已订阅 `card.action.trigger` 回调；**同一个应用的卡片点击只能有一个监听**，本机只跑 Codeer 这一个消费者
+
+Codeer 直接调 lark-cli 发卡和收点击，**不依赖 agent-autoloop 中台**；`CODEER_LARK_CLI` / `CODEER_FEISHU_OPEN_ID` 可覆盖自动探测。
 
 ## 工作原理
 
@@ -82,7 +85,7 @@ CodeBuddy 必须以**调试模式**启动，Codeer 依赖两个端口：
 - 代点：换算全链偏移后在对应 target 会话派发可信鼠标事件（`Input.dispatchMouseEvent`）
 - 账号切换：经 9244 沿闭包链定位官方认证服务，调 `storeSession` 换会话并广播
 - 积分接口：`workbuddy.cn` 的 billing meter 接口（余额分段 + 分页用量）
-- 飞书：提醒与按钮卡经本机 agent-autoloop 中台转发；Codeer 订阅中台事实流 `GET /v1/stream`，收到卡片答复后按卡片编号映射回待办代点
+- 飞书：直接调本机 `lark-cli` —— 文字用 `im +messages-send --text`，按钮卡用 `--msg-type interactive`，点击靠常驻 `event consume card.action.trigger`（长连接），点完用 `im messages patch` 把卡改成已处理
 
 ## 构建与运行
 
@@ -145,7 +148,7 @@ Sources/Codeer/
 ├── CreditService.swift            积分/用量接口
 ├── CreditPanelController.swift    积分看板浮窗
 ├── IdleEscalation.swift           超时升级（飞书提醒 / 自动运行 / 危险命令保护）
-├── AutoloopHub.swift              agent-autoloop 中台对接（发按钮卡 + 订阅点击）
+├── FeishuBridge.swift             直接调 lark-cli（发文字/按钮卡、监听点击、改卡结案）
 ├── PanelController.swift          刘海卡片 UI
 ├── AXInspector.swift              AX 树遍历（窗口聚焦，v1 遗留）
 ├── WindowFocus.swift              按项目名聚焦对话窗口
@@ -162,6 +165,7 @@ nudge_hook.py                      v2 的 Stop 钩子脚本（已归档）
 - `swift run Codeer --cdp-probe` — CDP 连接排查
 - `--escalate-simulate` — 超时升级决策矩阵自检（不连 CDP、不发消息）
 - `--feishu-test` — 真发一条飞书通知，验证通道
+- `--feishu-card-test` — 真发一张按钮卡并等点击，验证「发卡 → 点 → 回调」整条链路（120 秒没点算失败）。**跑之前要先退出 Codeer**：同一个应用的两个 consumer 会抢同一条事件，点击会被主进程收走，自检进程永远等不到
 - `--eval '<js>'` — 在聊天 target 里跑一段 JS 并打印结果（DOM 结构排查）
 - `--tap x y` — 按内层 iframe 视口坐标派发真实鼠标事件（验证元素能否点动）
 - `defaults write com.codeer.app codeer.debug.fakePending -float 5` — 启动时注入一张假确认卡（只验计时与推送，不碰真实 DOM）

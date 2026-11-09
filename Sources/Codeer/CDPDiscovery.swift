@@ -191,9 +191,10 @@ enum CDPProbe {
       const f = document.querySelector('iframe');
       const d = f && f.contentDocument;
       if (!d) return JSON.stringify({ pending: false });
+      const isTab = el => Array.from(el.classList).some(c => c === 'session-tab' || c.startsWith('session-tab_'));
       const tabs = [...d.querySelectorAll('[class*="agent-state-indicator"][class*="agent-state-question"]')]
         .map(ind => ind.closest('[class*="session-tab"]'))
-        .filter(tab => tab && !tab.className.includes('active'));
+        .filter(tab => tab && isTab(tab) && !tab.className.includes('active'));
       const list = tabs.map(tab => {
         const name = (tab.querySelector('[class*="session-tab-name"]')?.textContent || '').trim();
         tab.scrollIntoView({ block: 'nearest' });
@@ -205,6 +206,10 @@ enum CDPProbe {
     """#
 
     /// 按对话名定位 session-tab（坐标为内层 iframe 视口）
+    /// 2026-11-09 实锤：`[class*="session-tab"]` 会先命中容器 `.session-tabs`（整条 tab 条），
+    /// 老写法取第一个匹配 → 点容器中心（187,16）毫无反应；且检测侧把名字截断过，
+    /// 精确比对长名字永远失败。所以：① 只认真 tab（class 词元是 session-tab 或 session-tab_*）
+    /// ② 名字先精确、再互相前缀匹配
     static func sessionTabRect(name: String) -> String {
         #"""
         (() => {
@@ -212,12 +217,21 @@ enum CDPProbe {
           const d = f && f.contentDocument;
           if (!d) return JSON.stringify({ err: 'no-doc' });
           const want = "\#(name)";
-          const tab = [...d.querySelectorAll('[class*="session-tab"]')].find(t => {
+          const isTab = el => Array.from(el.classList).some(c => c === 'session-tab' || c.startsWith('session-tab_'));
+          const tabs = [...d.querySelectorAll('[class*="session-tab"]')].filter(isTab);
+          const nameOf = t => {
             const n = t.querySelector('[class*="session-tab-name"]');
-            return n && (n.textContent || '').trim() === want;
-          });
-          if (!tab) return JSON.stringify({ err: 'not-found' });
-          tab.scrollIntoView({ block: 'nearest' });
+            return n ? (n.textContent || '').trim() : '';
+          };
+          let tab = tabs.find(t => nameOf(t) === want);
+          if (!tab) {
+            tab = tabs.find(t => {
+              const n = nameOf(t);
+              return n && want && (n.startsWith(want) || want.startsWith(n));
+            });
+          }
+          if (!tab) return JSON.stringify({ err: 'not-found', names: tabs.map(nameOf).map(n => n.slice(0, 20)) });
+          tab.scrollIntoView({ block: 'nearest', inline: 'center' });
           const r = tab.getBoundingClientRect();
           return JSON.stringify({ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
         })()

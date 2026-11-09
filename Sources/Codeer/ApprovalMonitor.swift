@@ -23,11 +23,21 @@ final class ApprovalMonitor {
     private var itemTargets: [String: String] = [:]      // item.id → webviewTargetId
     /// 用户点「忽略」的后台对话 tab（targetId8|tabName）；该 tab 的 question 状态消失后自动移除
     private var ignoredBackgroundTabs: Set<String> = []
+    /// 超时升级状态（按 item.id）：已发过飞书提醒 / 已发过危险告警 / 自动点运行的尝试记录
+    private var escalatedReminded: Set<String> = []
+    private var escalatedDangerWarned: Set<String> = []
+    private var autoRunAttempts: [String: (count: Int, last: Date)] = [:]
+    /// 超时提醒的本机桌面通知回调（AppDelegate 接到 notify）
+    var onEscalate: ((String) -> Void)?
     private var loop: Task<Void, Never>?
     private var lastScan = Date.distantPast
 
     init(panel: PanelController) {
         self.panel = panel
+        // 飞书按钮点击 → 回到这里代点（订阅由 AppDelegate 启动）
+        AutoloopHub.shared.onAnswer = { [weak self] itemId, choice in
+            self?.decideRemote(itemId: itemId, choice: choice)
+        }
     }
 
     func start() {
@@ -276,6 +286,158 @@ final class ApprovalMonitor {
         }
     }
 
+    /// 联调用：注入一张不会被探针覆盖的假确认卡（挂在伪 target "FAKE" 下），
+    /// 用来验证「超时提醒 → 飞书 → 自动运行」整条链路。由 defaults 键触发，见 AppDelegate。
+    func injectFakeConfirm(secondsAgo: TimeInterval) {
+        let item = PendingItem(
+            id: "confirm:FAKE:echo hello",
+            kind: "confirm",
+            toolName: "bash",
+            summary: "echo hello（假卡：验证超时自动运行，不会真执行）",
+            projectPath: "",
+            projectName: "Codeer 自测",
+            since: Date().addingTimeInterval(-secondsAgo),
+            deadline: Date().addingTimeInterval(60)
+        )
+        stateLock.withLock {
+            pendings["FAKE"] = [item]
+            itemTargets[item.id] = "FAKE"
+        }
+        let all = snapshotAllItems()
+        Task { @MainActor in panel.update(items: all) }
+        NSLog("[ApprovalMonitor] 已注入假确认卡（%.0fs 前出现）", secondsAgo)
+    }
+
+    // MARK: - 超时升级（5 分钟飞书提醒 / 10 分钟确认框自动运行）
+
+    /// 每秒随主循环跑一遍，只处理「当前仍在待办列表里」的项——用户操作过、
+    /// 或 IDE 侧自己消失的项下一轮就不在 items 里，计时自然失效（状态同步清理）。
+    private func handleTimeoutEscalation(_ items: [PendingItem]) {
+        let live = Set(items.map { $0.id })
+        escalatedReminded.formIntersection(live)
+        escalatedDangerWarned.formIntersection(live)
+        autoRunAttempts = autoRunAttempts.filter { live.contains($0.key) }
+        // 待办已经消失（本机点了/自动运行了/IDE 侧自己消失）：顺手结案飞书上那张卡
+        AutoloopHub.shared.resolveMissing(live: live, reason: "已在 Codeer 处理")
+        guard CodeerPrefs.timeoutEscalation else { return }
+
+        let now = Date()
+        for item in items {
+            let age = now.timeIntervalSince(item.since)
+            let attempt = autoRunAttempts[item.id] ?? (0, Date.distantPast)
+            let step = EscalationPolicy.step(
+                kind: item.kind,
+                age: age,
+                dangerous: CodeerPrefs.dangerGuard && DangerGuard.isDangerous(item.summary),
+                autoRunEnabled: CodeerPrefs.autoRunOnTimeout,
+                guardOn: CodeerPrefs.dangerGuard,
+                attempts: attempt.count,
+                sinceLastAttempt: now.timeIntervalSince(attempt.last)
+            )
+
+            // ① 5 分钟：发飞书（同一张卡只发一次）
+            if step.remind, !escalatedReminded.contains(item.id) {
+                escalatedReminded.insert(item.id)
+                NSLog("[ApprovalMonitor] 超时提醒（%.0fs 未处理）：%@", age, String(item.id.prefix(60)))
+                onEscalate?(EscalationText.shortNotice(for: item))
+                let text = EscalationText.reminder(for: item, age: age)
+                if let options = askOptions(for: item) {
+                    // 能在飞书里点的就用按钮卡，点完从事实流回到这里代点 IDE
+                    Task { [weak self] in
+                        _ = self
+                        let card = await AutoloopHub.shared.sendAsk(
+                            itemId: item.id,
+                            key: FeishuNudge.makeKey(item: item, suffix: "q"),
+                            title: EscalationText.askTitle(for: item),
+                            text: text,
+                            options: options,
+                            recommend: item.kind == "confirm" ? 0 : nil
+                        )
+                        if card == nil {
+                            FeishuNudge.send(
+                                key: FeishuNudge.makeKey(item: item, suffix: "r"),
+                                text: text
+                            )
+                        }
+                    }
+                } else {
+                    // 多选/选项过多/输入类：hub 卡片放不下，退回纯通知
+                    FeishuNudge.send(
+                        key: FeishuNudge.makeKey(item: item, suffix: "r"),
+                        text: text
+                    )
+                }
+            }
+
+            // ② 10 分钟：只有确认框有「默认选择运行」的语义，选项卡/输入类不代答
+            switch step.action {
+            case .block:
+                guard !escalatedDangerWarned.contains(item.id) else { continue }
+                escalatedDangerWarned.insert(item.id)
+                NSLog("[ApprovalMonitor] 危险命令保护命中，不自动运行：%@", String(item.id.prefix(60)))
+                FeishuNudge.send(
+                    key: FeishuNudge.makeKey(item: item, suffix: "w"),
+                    text: EscalationText.dangerBlocked(for: item)
+                )
+                onEscalate?("危险命令未自动运行（\(item.projectName)）")
+            case .run:
+                autoRunAttempts[item.id] = (attempt.count + 1, now)
+                NSLog("[ApprovalMonitor] 超时自动运行（第 %d 次，%.0fs 未处理）：%@",
+                      attempt.count + 1, age, String(item.id.prefix(60)))
+                decide(allow: true, item: item)
+                if attempt.count == 0 {
+                    FeishuNudge.send(
+                        key: FeishuNudge.makeKey(item: item, suffix: "a"),
+                        text: EscalationText.autoRan(for: item)
+                    )
+                }
+            case .none:
+                break
+            }
+        }
+    }
+
+    /// 飞书卡片能放的按钮（hub 的 ask 卡最多 5 个、单选）；放不下返回 nil → 退回纯通知
+    private func askOptions(for item: PendingItem) -> [String]? {
+        switch item.kind {
+        case "confirm":
+            return ["运行", "跳过", "拒绝"]
+        case "background":
+            return ["切过去处理", "忽略"]
+        case "options":
+            guard !item.multiSelect, (2...5).contains(item.options.count) else { return nil }
+            return item.options
+        default:
+            return nil
+        }
+    }
+
+    /// 飞书上点了按钮：找到对应待办，走和刘海卡完全相同的代点入口
+    private func decideRemote(itemId: String, choice: Int) {
+        let item: PendingItem? = stateLock.withLock {
+            pendings.values.flatMap { $0 }.first { $0.id == itemId }
+        }
+        guard let item else {
+            NSLog("[ApprovalMonitor] 飞书点击：待办已消失，忽略（%@）", String(itemId.prefix(50)))
+            return
+        }
+        let options = askOptions(for: item) ?? []
+        NSLog("[ApprovalMonitor] 飞书点击「%@」（窗口 %@）",
+              options.indices.contains(choice) ? options[choice] : "#\(choice)",
+              item.projectName)
+        switch item.kind {
+        case "confirm":
+            switch choice {
+            case 0: decide(allow: true, item: item)
+            case 1: decideSkip(item: item)
+            default: decide(allow: false, item: item)
+            }
+        default:
+            guard options.indices.contains(choice) else { return }
+            decide(option: options[choice], item: item)
+        }
+    }
+
     // MARK: - 主循环
 
     private func run() async {
@@ -299,6 +461,7 @@ final class ApprovalMonitor {
                     }
                 }
                 let items = snapshotAllItems()
+                handleTimeoutEscalation(items)
                 await MainActor.run { panel.update(items: items) }
                 try await sleepSeconds(1)
             } catch is CancellationError {

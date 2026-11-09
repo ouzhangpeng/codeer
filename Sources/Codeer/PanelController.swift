@@ -132,15 +132,48 @@ struct ConfirmCardView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if let hint = escalationHint {
+                Text(hint)
+                    .font(.system(size: 10))
+                    .foregroundStyle(labelSecondary)
+                    .lineLimit(1)
+            }
         }
     }
 
-    /// 内容高度估算：标题行 20 + 命令块（按字数折行）+ 按钮 28 + 间距
+    /// 超时升级提示：剩余多久发飞书提醒 / 剩余多久自动运行（每秒随 tick 重算）
+    private var escalationHint: String? {
+        _ = tick
+        guard CodeerPrefs.timeoutEscalation else { return nil }
+        let age = Date().timeIntervalSince(item.since)
+        let danger = CodeerPrefs.dangerGuard && DangerGuard.isDangerous(item.summary)
+        if age < EscalationPolicy.remindAfter {
+            var parts = ["\(mmss(EscalationPolicy.remindAfter - age)) 后提醒"]
+            if CodeerPrefs.autoRunOnTimeout {
+                parts.append(danger
+                    ? "\(mmss(EscalationPolicy.actAfter - age)) 后需手动处理（危险命令保护）"
+                    : "\(mmss(EscalationPolicy.actAfter - age)) 后自动运行")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if !CodeerPrefs.autoRunOnTimeout { return "已发飞书提醒 · 自动运行已关闭" }
+        if danger { return "已提醒 · 危险命令保护生效，需你手动处理" }
+        return "已发飞书提醒 · \(mmss(EscalationPolicy.actAfter - age)) 后自动运行"
+    }
+
+    /// 内容高度估算：标题行 20 + 命令块（按字数折行）+ 按钮 28 + 超时提示行 + 间距
     static func cardHeight(_ item: PendingItem) -> CGFloat {
         let charsPerLine = 40.0
         let lines = max(1, (Double(item.summary.count) / charsPerLine).rounded(.up))
-        return 80 + CGFloat(lines) * 15
+        let hint: CGFloat = CodeerPrefs.timeoutEscalation ? 16 : 0
+        return 80 + CGFloat(lines) * 15 + hint
     }
+}
+
+/// 倒计时显示（m:ss）
+private func mmss(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds.rounded()))
+    return String(format: "%d:%02d", total / 60, total % 60)
 }
 
 /// 完成通知卡内容
@@ -272,6 +305,12 @@ struct OptionCardView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if let hint = escalationHint {
+                Text(hint)
+                    .font(.system(size: 10))
+                    .foregroundStyle(labelSecondary)
+                    .lineLimit(1)
+            }
         }
         .onAppear {
             // 种子勾选：创建卡时 IDE 侧已勾的项（用户可能先在 IDE 手动勾过）
@@ -279,12 +318,23 @@ struct OptionCardView: View {
         }
     }
 
+    /// 超时提示：这类卡没有默认可选项，只提醒不代答
+    private var escalationHint: String? {
+        guard CodeerPrefs.timeoutEscalation else { return nil }
+        let age = Date().timeIntervalSince(item.since)
+        if age < EscalationPolicy.remindAfter {
+            return "\(mmss(EscalationPolicy.remindAfter - age)) 后提醒飞书 · 需你手动\(item.multiSelect ? "勾选" : "选择")"
+        }
+        return "已发飞书提醒 · 需你手动\(item.multiSelect ? "勾选" : "选择")"
+    }
+
     static func cardHeight(_ item: PendingItem) -> CGFloat {
         let optionRows = CGFloat(min(item.options.count, 6))
         let base: CGFloat = 48
         let question: CGFloat = item.summary.isEmpty ? 0 : 34
         let submit: CGFloat = item.multiSelect ? 40 : 0
-        return base + question + optionRows * 33 + submit + 30
+        let hint: CGFloat = CodeerPrefs.timeoutEscalation ? 16 : 0
+        return base + question + optionRows * 33 + submit + hint + 30
     }
 }
 

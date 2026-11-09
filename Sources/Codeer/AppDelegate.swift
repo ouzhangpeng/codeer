@@ -53,8 +53,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.onCustomInput = { [weak monitor] item in
             monitor?.decideCustomInput(item: item)
         }
+        monitor.onEscalate = { [weak self] text in
+            DispatchQueue.main.async { self?.notify(text) }
+        }
         self.monitor = monitor
         monitor.start()
+        // 订阅中台事实流：飞书上点了按钮（运行/拒绝/选项）→ 回来代点 IDE
+        AutoloopHub.shared.startStreaming()
+
+        // 联调：defaults write com.codeer.app codeer.debug.fakePending -float 5
+        // 启动 1.5s 后注入一张假确认卡（5 = 假装 5 秒前就出现了），验证超时升级用
+        let fakeAge = UserDefaults.standard.double(forKey: "codeer.debug.fakePending")
+        if fakeAge > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak monitor] in
+                monitor?.injectFakeConfirm(secondsAgo: fakeAge)
+            }
+        }
 
         NSLog("[Codeer] started (CDP edition)")
     }
@@ -169,6 +183,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         focusToggle.target = self
         focusToggle.state = CodeerPrefs.focusAfterAction ? .on : .off
         menu.addItem(focusToggle)
+
+        menu.addItem(.separator())
+
+        // 超时升级：5 分钟没处理 → 飞书提醒；再 5 分钟 → 确认框自动点「运行」
+        let escalateToggle = NSMenuItem(
+            title: "超时提醒（5 分钟 → 飞书）",
+            action: #selector(toggleTimeoutEscalation(_:)),
+            keyEquivalent: ""
+        )
+        escalateToggle.target = self
+        escalateToggle.state = CodeerPrefs.timeoutEscalation ? .on : .off
+        menu.addItem(escalateToggle)
+
+        let autoRunToggle = NSMenuItem(
+            title: "10 分钟未处理自动点「运行」",
+            action: #selector(toggleAutoRunOnTimeout(_:)),
+            keyEquivalent: ""
+        )
+        autoRunToggle.target = self
+        autoRunToggle.state = CodeerPrefs.autoRunOnTimeout ? .on : .off
+        autoRunToggle.isEnabled = CodeerPrefs.timeoutEscalation
+        menu.addItem(autoRunToggle)
+
+        let dangerToggle = NSMenuItem(
+            title: "危险命令保护（不自动运行）",
+            action: #selector(toggleDangerGuard(_:)),
+            keyEquivalent: ""
+        )
+        dangerToggle.target = self
+        dangerToggle.state = CodeerPrefs.dangerGuard ? .on : .off
+        dangerToggle.isEnabled = CodeerPrefs.timeoutEscalation && CodeerPrefs.autoRunOnTimeout
+        menu.addItem(dangerToggle)
 
         menu.addItem(.separator())
 
@@ -297,6 +343,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleFocusAfterAction(_ sender: NSMenuItem) {
         CodeerPrefs.focusAfterAction.toggle()
         sender.state = CodeerPrefs.focusAfterAction ? .on : .off
+    }
+
+    @objc private func toggleTimeoutEscalation(_ sender: NSMenuItem) {
+        CodeerPrefs.timeoutEscalation.toggle()
+        sender.state = CodeerPrefs.timeoutEscalation ? .on : .off
+    }
+
+    @objc private func toggleAutoRunOnTimeout(_ sender: NSMenuItem) {
+        CodeerPrefs.autoRunOnTimeout.toggle()
+        sender.state = CodeerPrefs.autoRunOnTimeout ? .on : .off
+    }
+
+    @objc private func toggleDangerGuard(_ sender: NSMenuItem) {
+        CodeerPrefs.dangerGuard.toggle()
+        sender.state = CodeerPrefs.dangerGuard ? .on : .off
     }
 
     /// 打开积分看板浮窗（各账号积分 / 用量统计 / 过期提醒）

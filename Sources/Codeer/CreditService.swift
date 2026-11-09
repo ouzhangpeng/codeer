@@ -10,13 +10,25 @@ struct CreditSegment {
     let source: String
 }
 
+/// 企业额度：企业账号没有个人资源包（get-user-resource 返回空），额度按企业周期计
+/// limit = 周期总额度，used = 已用，left = limit - used，cycleReset = 周期重置时间
+struct EnterpriseQuota {
+    let limit: Double
+    let used: Double
+    let left: Double
+    let cycleStart: Date?
+    let cycleReset: Date?
+}
+
 /// 单账号积分汇总
 struct CreditSummary {
     let uid: String
-    let nickname: String
-    var credits: Double = 0          // 剩余（周期剩余口径，WorkDaddy 同款）
-    var totalDosage: Double = 0      // 累计用量
+    let displayName: String
+    let enterpriseName: String?
+    var credits: Double = 0          // 剩余（个人资源包剩余 + 企业额度剩余）
+    var totalDosage: Double = 0      // 个人累计用量（企业账号为 0）
     var segments: [CreditSegment] = []
+    var enterprise: EnterpriseQuota?
     var error: String?
 }
 
@@ -24,6 +36,7 @@ struct CreditSummary {
 struct UsageAggregate {
     var days: [UsageDay] = []        // 按日积分消耗（升序）
     var models: [(model: String, credit: Double)] = []  // 按模型 Top（降序）
+    var recent: [UsageRow] = []      // 最近逐条明细（降序）
     var error: String?
     var total: Double = 0
 }
@@ -32,6 +45,13 @@ struct UsageDay {
     let date: String                 // yyyy-MM-dd
     let credit: Double
     let requests: Int
+}
+
+/// 单条用量明细（一次请求）
+struct UsageRow {
+    let time: Date
+    let model: String
+    let credit: Double
 }
 
 // MARK: - 积分服务（照抄 WorkDaddy 的数据源与解析口径）
@@ -73,18 +93,38 @@ final class CreditService {
 
     struct AccountCred {
         let uid: String
-        let nickname: String
+        let displayName: String      // 展示名：优先 displayName（企业账号 nickname 常是随机 label）
+        let enterpriseId: String?
+        let enterpriseName: String?
         let token: String
     }
 
     private var currentSessionCache: AccountCred?
 
+    /// 从会话 JSON 提取展示信息（企业账号需 enterpriseId 才能查到企业额度）
+    private static func cred(from json: [String: Any], uid: String) -> AccountCred? {
+        guard let account = json["account"] as? [String: Any],
+              let auth = json["auth"] as? [String: Any],
+              let token = auth["accessToken"] as? String, !token.isEmpty else { return nil }
+        let name = ["displayName", "enterpriseUserName", "nickname", "label"]
+            .compactMap { (account[$0] as? String)?.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        let entId = (account["enterpriseId"] as? String)?.trimmingCharacters(in: .whitespaces)
+        let entName = (account["enterpriseName"] as? String)?.trimmingCharacters(in: .whitespaces)
+        return AccountCred(
+            uid: uid,
+            displayName: name ?? uid,
+            enterpriseId: (entId?.isEmpty == false) ? entId : nil,
+            enterpriseName: (entName?.isEmpty == false) ? entName : nil,
+            token: token
+        )
+    }
+
     /// 当前登录账号（NativeAuth 读取，失败则只返回已备份账号）
     private func currentAccount() async -> AccountCred? {
         if let c = currentSessionCache { return c }
         guard let session = try? await NativeAuth.shared.readSession() else { return nil }
-        guard let token = session.json["auth"] as? [String: Any], let token = token["accessToken"] as? String, !token.isEmpty else { return nil }
-        let cred = AccountCred(uid: session.uid, nickname: session.nickname, token: token)
+        guard let cred = Self.cred(from: session.json, uid: session.uid) else { return nil }
         currentSessionCache = cred
         return cred
     }
@@ -100,17 +140,76 @@ final class CreditService {
         }
         for info in AccountStore.shared.list() where !seen.contains(info.uid) {
             guard let session = try? AccountStore.shared.load(uid: info.uid),
-                  let auth = session.json["auth"] as? [String: Any],
-                  let token = auth["accessToken"] as? String, !token.isEmpty else { continue }
-            result.append(AccountCred(uid: session.uid, nickname: session.nickname, token: token))
-            seen.insert(session.uid)
+                  let cred = Self.cred(from: session.json, uid: session.uid) else { continue }
+            result.append(cred)
+            seen.insert(cred.uid)
         }
         return result
     }
 
     // MARK: 余额 + 积分段（过期情况的数据源）
 
-    func fetchCredits(accessToken: String) async throws -> (credits: Double, totalDosage: Double, segments: [CreditSegment]) {
+    /// 汇总积分：个人资源包 + 企业额度（企业账号个人资源包为空，额度走企业接口）
+    func fetchCredits(accessToken: String, enterpriseId: String?) async throws -> (credits: Double, totalDosage: Double, segments: [CreditSegment], enterprise: EnterpriseQuota?) {
+        var personal: (credits: Double, totalDosage: Double, segments: [CreditSegment])?
+        var personalError: Error?
+        do {
+            personal = try await fetchPersonalCredits(accessToken: accessToken)
+        } catch {
+            personalError = error
+        }
+
+        var enterprise: EnterpriseQuota?
+        var enterpriseError: Error?
+        if let enterpriseId, !enterpriseId.isEmpty {
+            do {
+                enterprise = try await fetchEnterpriseQuota(accessToken: accessToken, enterpriseId: enterpriseId)
+            } catch {
+                enterpriseError = error
+            }
+        }
+
+        // 两条路都失败才算失败（企业账号个人接口返回空是正常情况）
+        if personal == nil && enterprise == nil {
+            throw personalError ?? enterpriseError
+                ?? NSError(domain: "credit", code: -1, userInfo: [NSLocalizedDescriptionKey: "未获取到积分数据"])
+        }
+
+        let p = personal ?? (credits: 0, totalDosage: 0, segments: [CreditSegment]())
+        let credits = p.credits + (enterprise?.left ?? 0)
+        return (
+            credits: (credits * 100).rounded() / 100,
+            totalDosage: p.totalDosage,
+            segments: p.segments,
+            enterprise: enterprise
+        )
+    }
+
+    /// 企业额度：POST /billing/meter/get-enterprise-user-usage（header X-Enterprise-Id）
+    /// 返回 {limitNum, credit(=已用), cycleStartTime, cycleEndTime, cycleResetTime}
+    func fetchEnterpriseQuota(accessToken: String, enterpriseId: String) async throws -> EnterpriseQuota {
+        let json = try await Self.post(
+            path: "/billing/meter/get-enterprise-user-usage",
+            token: accessToken,
+            body: [:],
+            headers: ["X-Enterprise-Id": enterpriseId]
+        )
+        var data = json["data"] as? [String: Any] ?? [:]
+        if let nested = data["data"] as? [String: Any] { data = nested }
+        guard let limit = Self.firstNumber(data, ["limitNum", "LimitNum"]) else {
+            throw NSError(domain: "credit", code: -1, userInfo: [NSLocalizedDescriptionKey: "企业额度接口未返回额度"])
+        }
+        let used = Self.firstNumber(data, ["credit", "usedNum", "used", "Credit"]) ?? 0
+        return EnterpriseQuota(
+            limit: limit,
+            used: used,
+            left: max(0, limit - used),
+            cycleStart: Self.parseTime(data["cycleStartTime"]),
+            cycleReset: Self.parseTime(data["cycleResetTime"]) ?? Self.parseTime(data["cycleEndTime"])
+        )
+    }
+
+    private func fetchPersonalCredits(accessToken: String) async throws -> (credits: Double, totalDosage: Double, segments: [CreditSegment]) {
         let body: [String: Any] = [
             "PageNumber": 1,
             "PageSize": 100,
@@ -217,7 +316,16 @@ final class CreditService {
         }
         let dayList = byDay.keys.sorted().map { UsageDay(date: $0, credit: (byDay[$0]!.credit * 100).rounded() / 100, requests: byDay[$0]!.count) }
         let modelList = byModel.map { (model: $0.key, credit: $0.value) }.sorted { $0.credit > $1.credit }
-        return UsageAggregate(days: dayList, models: Array(modelList.prefix(8)), error: nil, total: (totalCredit * 100).rounded() / 100)
+        let recent = rows.sorted { $0.time > $1.time }
+            .prefix(20)
+            .map { UsageRow(time: $0.time, model: $0.model, credit: ($0.credit * 100).rounded() / 100) }
+        return UsageAggregate(
+            days: dayList,
+            models: Array(modelList.prefix(8)),
+            recent: Array(recent),
+            error: nil,
+            total: (totalCredit * 100).rounded() / 100
+        )
     }
 
     // MARK: 全账号并发查询（batch 3，WorkDaddy 同款节流）
@@ -232,14 +340,15 @@ final class CreditService {
             let results = await withTaskGroup(of: (Int, CreditSummary, UsageAggregate?).self) { group in
                 for (i, acc) in batch.enumerated() {
                     group.addTask { [weak self] in
-                        guard let self else { return (i, CreditSummary(uid: acc.uid, nickname: acc.nickname), nil) }
-                        var summary = CreditSummary(uid: acc.uid, nickname: acc.nickname)
+                        var summary = CreditSummary(uid: acc.uid, displayName: acc.displayName, enterpriseName: acc.enterpriseName)
+                        guard let self else { return (i, summary, nil) }
                         var agg: UsageAggregate?
                         do {
-                            let r = try await self.fetchCredits(accessToken: acc.token)
+                            let r = try await self.fetchCredits(accessToken: acc.token, enterpriseId: acc.enterpriseId)
                             summary.credits = r.credits
                             summary.totalDosage = r.totalDosage
                             summary.segments = r.segments
+                            summary.enterprise = r.enterprise
                         } catch {
                             summary.error = error.localizedDescription
                         }
@@ -265,7 +374,7 @@ final class CreditService {
 
     // MARK: HTTP
 
-    private static func post(path: String, token: String, body: [String: Any]) async throws -> [String: Any] {
+    private static func post(path: String, token: String, body: [String: Any], headers: [String: String] = [:]) async throws -> [String: Any] {
         guard let url = URL(string: apiHost + path) else { throw URLError(.badURL) }
         var req = URLRequest(url: url, timeoutInterval: 12)
         req.httpMethod = "POST"
@@ -276,6 +385,7 @@ final class CreditService {
         req.setValue("\(apiHost)/profile/plans-usage", forHTTPHeaderField: "referer")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36", forHTTPHeaderField: "user-agent")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await URLSession.shared.data(for: req)
         if (resp as? HTTPURLResponse)?.statusCode == 401 {

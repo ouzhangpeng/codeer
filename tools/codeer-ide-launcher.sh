@@ -1,16 +1,16 @@
 #!/bin/bash
 #
-# 以调试模式启动 CodeBuddy CN（供 nudge 监视与账号切换使用）
+# 以调试模式启动 CodeBuddy CN（供 Codeer 监视与账号切换使用）
 #
 # 说明：
 #   调试端口 = CDP 9224（聊天面板监视）+ Node inspector 9244（主进程账号切换）。
 #   CodeBuddy 正常运行时不会带这些端口，所以要用本命令启动，
 #   或在已跑着一个「无端口实例」时由本命令拒绝重复启动（避免开两个实例）。
 #
-# 用法：
-#   codebuddy            # 启动（已在运行则提示，不做任何破坏性操作）
-#   codebuddy --stop     # 退出 CodeBuddy（正常退出超时 8s 自动强杀）
-#   codebuddy --status   # 查看运行状态与端口
+# 用法（命令名 codeer-ide，把 codebuddy 让给官方 CLI）：
+#   codeer-ide            # 启动（已在运行则提示，不做任何破坏性操作）
+#   codeer-ide --stop     # 退出 CodeBuddy（正常退出超时 8s 自动强杀）
+#   codeer-ide --status   # 查看运行状态与端口
 
 set -u
 
@@ -51,13 +51,13 @@ case "${1:-}" in
     if is_running; then
       echo "✅ CodeBuddy 正在运行"
       if is_cdp_up; then
-        echo "✅ 调试端口 ${CDP_PORT} 正常（nudge 可用）"
+        echo "✅ 调试端口 ${CDP_PORT} 正常（Codeer 可用）"
       else
-        echo "❌ 调试端口 ${CDP_PORT} 不通（这次不是用 codebuddy 命令启动的）"
-        echo "   修复：nudge --relaunch 重启一次（会话自动恢复）"
+        echo "❌ 调试端口 ${CDP_PORT} 不通（这次不是用 codeer-ide 命令启动的）"
+        echo "   修复：codeer --relaunch 重启一次（会话自动恢复）"
       fi
     else
-      echo "❌ CodeBuddy 未运行（执行 codebuddy 以调试模式启动）"
+      echo "❌ CodeBuddy 未运行（执行 codeer-ide 以调试模式启动）"
     fi
     exit 0
     ;;
@@ -72,11 +72,11 @@ esac
 if is_running; then
   echo "✅ CodeBuddy 已在运行。"
   if is_cdp_up; then
-    echo "   调试端口正常，nudge 可用。"
+    echo "   调试端口正常，Codeer 可用。"
   else
     echo "   ⚠️ 但当前实例没有调试端口（可能是手动启动的）。"
-    echo "      需要调试端口时：退出 CodeBuddy 后重新执行 codebuddy，"
-    echo "      或直接 nudge --relaunch（自动重启并保留会话）。"
+    echo "      需要调试端口时：退出 CodeBuddy 后重新执行 codeer-ide，"
+    echo "      或直接 codeer --relaunch（自动重启并保留会话）。"
   fi
   exit 0
 fi

@@ -1,5 +1,5 @@
-// 合成测试：往聊天 DOM 注入一对假的「运行/拒绝」按钮，触发 nudge 全链路
-// 用法：node nudge-fake-confirm.mjs inject | remove
+// 合成测试：往聊天 DOM 注入一对假的「运行/拒绝」按钮，触发 Codeer 全链路（不出卡、不弹窗，纯 DOM 假元素）
+// 用法：node tools/fake-confirm.mjs inject | remove
 const mode = process.argv[2] || 'inject';
 const list = await (await fetch('http://127.0.0.1:9224/json/list')).json();
 
@@ -23,11 +23,11 @@ const expr = mode === 'inject' ? `
     const f = document.querySelector('iframe');
     const d = f && f.contentDocument;
     if (!d) return 'no-doc';
-    if (d.getElementById('__nudge-fake')) return 'exists';
+    if (d.getElementById('__codeer-fake')) return 'exists';
     const box = d.createElement('div');
-    box.id = '__nudge-fake';
+    box.id = '__codeer-fake';
     box.style.cssText = 'position:fixed;top:8px;left:8px;z-index:99999;background:#222;color:#fff;padding:8px;font-size:12px;';
-    box.innerText = 'touch /tmp/nudge-e2e-confirm-test\\n';
+    box.innerText = 'touch /tmp/codeer-e2e-confirm-test\\n';
     const run = d.createElement('div'); run.className = 'menu-item'; run.innerText = '运行';
     const deny = d.createElement('div'); deny.className = 'menu-item'; deny.innerText = '拒绝';
     box.appendChild(run); box.appendChild(deny);
@@ -38,7 +38,7 @@ const expr = mode === 'inject' ? `
   (() => {
     const f = document.querySelector('iframe');
     const d = f && f.contentDocument;
-    const el = d && d.getElementById('__nudge-fake');
+    const el = d && d.getElementById('__codeer-fake');
     if (el) el.remove();
     return 'removed';
   })()

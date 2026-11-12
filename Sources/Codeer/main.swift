@@ -228,6 +228,24 @@ if let index = CommandLine.arguments.firstIndex(of: "--tap"),
     dispatchMain()
 }
 
+/// 当前登录账号：`Codeer --whoami`
+if CommandLine.arguments.contains("--whoami") {
+    Task {
+        do {
+            if let session = try await NativeAuth.shared.readSession() {
+                print("\(session.uid)  \(session.nickname)")
+            } else {
+                print("（读取不到当前登录会话）")
+            }
+            exit(0)
+        } catch {
+            print("FAIL \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+    dispatchMain()
+}
+
 /// 血缘审计 / 存量合并清理：`Codeer --sync-audit [--merge] [--dedupe]`
 if CommandLine.arguments.contains("--sync-audit") {
     let merge = CommandLine.arguments.contains("--merge")

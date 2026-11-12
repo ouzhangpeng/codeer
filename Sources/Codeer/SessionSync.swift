@@ -268,6 +268,12 @@ final class SessionSync {
         var updated: Set<String> = []
         let changes: [[String: Any]] = entries.compactMap { entry in
             guard var value = rawValues[entry.storageId] else { return nil }
+            // 源会话本来就属于目标账号 → 同步过去只会复制出一份同账号副本，直接跳过
+            if entry.userId == targetUserId {
+                NSLog("[SessionSync] 跳过「%@」：源会话已属于目标账号 %@",
+                      String(entry.title.prefix(16)), String(targetUserId.prefix(8)))
+                return nil
+            }
             let targetId: String
             let before: Any
             if let existing = existingCopies[entry.conversationId] {
@@ -314,6 +320,15 @@ final class SessionSync {
                 sourceConvId: entry.conversationId,
                 copyConvId: pair.new
             )
+            // 反向也记一笔：以后从副本同步回源账号时，合并回原会话而不是再新建一条
+            if !entry.userId.isEmpty {
+                LineageStore.shared.record(
+                    targetUid: entry.userId,
+                    sourceUid: targetUserId,
+                    sourceConvId: pair.new,
+                    copyConvId: entry.conversationId
+                )
+            }
         }
         return SyncCopyPlan(pairs: pairs, updated: updated)
     }

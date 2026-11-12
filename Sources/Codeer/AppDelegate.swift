@@ -387,8 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             completion("同步被拒：目标账号不可用或正在同步")
             return
         }
-        let selected = cachedSessionEntries.filter { storageIds.contains($0.storageId) && !$0.isBusy }
-        guard !selected.isEmpty else {
+        guard !storageIds.isEmpty else {
             completion("没有可同步的会话")
             return
         }
@@ -397,6 +396,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             var message: String
             do {
+                // 同步前重读一次会话池：面板列表可能是切账号之前加载的，
+                // 用旧快照当乐观锁 before 必然报「会话已变化，请刷新后重试」
+                let (freshEntries, freshRaw) = try await SessionSync.shared.listSessions()
+                let byId = Dictionary(freshEntries.map { ($0.storageId, $0) }, uniquingKeysWith: { a, _ in a })
+                let selected = storageIds.compactMap { byId[$0] }.filter { !$0.isBusy }
+                guard !selected.isEmpty else {
+                    syncInFlight = false
+                    await MainActor.run { completion("没有可同步的会话（列表已过期，请刷新后重试）") }
+                    return
+                }
                 // 同步前备份会话库
                 let dbPath = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Library/Application Support/CodeBuddy CN/codebuddy-sessions.vscdb")
@@ -406,20 +415,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let stamp = Int(Date().timeIntervalSince1970)
                 _ = try? FileManager.default.copyItem(at: dbPath, to: backupDir.appendingPathComponent("codebuddy-sessions-\(stamp).vscdb"))
 
-                let pairs = try await SessionSync.shared.copySessions(
-                    rawValues: cachedSessionRawValues,
+                let plan = try await SessionSync.shared.copySessions(
+                    rawValues: freshRaw,
                     entries: selected,
                     to: target.uid
                 )
                 // 会话文件树复制（history/messages 等内容，按账号目录树）
-                if let sourceUid = cachedCurrentUid {
+                // 源账号现读一次，切账号后缓存可能还是上一个账号
+                let liveUid = (try? await NativeAuth.shared.readSession())?.uid
+                if let sourceUid = liveUid ?? cachedCurrentUid {
                     try SessionSync.shared.copySessionFiles(
                         sourceUid: sourceUid,
                         targetUid: target.uid,
-                        pairs: pairs
+                        plan: plan
                     )
                 }
-                message = "已写入 \(pairs.count) 条到 \(target.nickname)"
+                message = plan.updated.isEmpty
+                    ? "已写入 \(plan.pairs.count) 条到 \(target.nickname)"
+                    : "已写入 \(plan.pairs.count) 条到 \(target.nickname)（合并 \(plan.updated.count) 条）"
                 sessionSelection.removeAll()
                 sessionListLoaded = false
                 // 重新加载并刷新面板

@@ -32,6 +32,8 @@ CodeBuddy IDE 的 macOS 菜单栏伴生工具：**等待确认时刘海弹卡 + 
 
 - 把 A 账号的历史会话复制到 B 账号（独立浮窗，多选）
 - 血缘去重：同一会话重复同步走更新而非新增副本；副本带 `originalId` 标记来源
+- 重复同步是**合并**：两边消息按 message id 取并集、按 `createdAt` 排序写回，谁都不覆盖谁；项目列表的 `lastMessageAt` 同步前推
+- 存量清理命令：`Codeer --sync-audit`（只诊断）/ `--merge`（合并落后与交叉的分支）/ `--dedupe`（清掉同账号同一血缘的多余副本，目录移到 `Codeer/trash`）
 
 ### 积分看板（M3）
 
@@ -101,6 +103,7 @@ codeer --log      # 跟踪日志（/tmp/codeer-run.log）
 codeer --relaunch # 以调试模式重启 CodeBuddy
 codeer --rebuild  # 重新编译并重启
 codeer --rebuild-app  # 重新生成 .app bundle 并重启
+codeer --patch-genie  # 重打 genie 账号菜单补丁（IDE 升级后需重跑）
 ```
 
 CodeBuddy 侧（~/.local/bin/codeer-ide）：
@@ -112,6 +115,8 @@ codeer-ide --status # 查看端口状态
 ```
 
 命令叫 `codeer-ide` 是为了把 `codebuddy` / `cbc` 让给官方 CLI（`@tencent-ai/codebuddy-code`）。
+
+**IDE 升级后必做**：升级会覆盖 app bundle 里 genie 扩展的账号菜单补丁，症状是切换账号后右上角头像菜单残留一行旧账号（两行看起来一模一样）。跑 `codeer --patch-genie` 再 `codeer --relaunch` 即可（补丁文件同时备份为 `index.js.bak-codeer-<日期>`）。
 
 启动顺序不限：Codeer 与 CodeBuddy 谁先启动都可以，Codeer 自动重连。
 

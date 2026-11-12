@@ -70,7 +70,8 @@ final class CDPClient: NSObject, URLSessionWebSocketDelegate {
             let cont = pending.removeValue(forKey: id)
             lock.unlock()
             if let cont {
-                if obj["error"] != nil {
+                if let error = obj["error"] {
+                    NSLog("[CDP] 命令被拒绝：%@", String(String(describing: error).prefix(300)))
                     cont.resume(throwing: CDPError.badPayload)
                 } else {
                     cont.resume(returning: obj)

@@ -99,6 +99,96 @@ if let index = CommandLine.arguments.firstIndex(of: "--eval"),
     dispatchMain()
 }
 
+/// 调试：在 IDE 主页面按视口坐标派发真实点击（`Codeer --tap-main 1491 16`）
+if let index = CommandLine.arguments.firstIndex(of: "--tap-main"),
+   index + 2 < CommandLine.arguments.count,
+   let tapX = Int(CommandLine.arguments[index + 1]),
+   let tapY = Int(CommandLine.arguments[index + 2]) {
+    Task {
+        guard let endpoint = await CDPDiscovery.discover() else {
+            print("FAIL 未发现 CDP 端口")
+            exit(2)
+        }
+        guard let main = endpoint.targets.first(where: { $0.kind == .main }),
+              let ws = main.wsURL, let url = URL(string: ws) else {
+            print("FAIL 没有 main target")
+            exit(2)
+        }
+        do {
+            let client = CDPClient()
+            try await client.connect(wsURL: url)
+            for type in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                _ = try await client.send(method: "Input.dispatchMouseEvent", params: [
+                    "type": type, "x": tapX, "y": tapY, "button": "left", "clickCount": 1,
+                ])
+            }
+            print("ok 已点击 (\(tapX),\(tapY))")
+            client.close()
+            exit(0)
+        } catch {
+            print("FAIL \(error)")
+            exit(2)
+        }
+    }
+    dispatchMain()
+}
+
+/// 调试：在 IDE 主页面（workbench）里跑一段 JS 并打印结果（`Codeer --eval-main '<js>'`）
+if let index = CommandLine.arguments.firstIndex(of: "--eval-main"),
+   index + 1 < CommandLine.arguments.count {
+    let expression = CommandLine.arguments[index + 1]
+    Task {
+        guard let endpoint = await CDPDiscovery.discover() else {
+            print("FAIL 未发现 CDP 端口")
+            exit(2)
+        }
+        guard let main = endpoint.targets.first(where: { $0.kind == .main }),
+              let ws = main.wsURL, let url = URL(string: ws) else {
+            print("FAIL 没有 main target")
+            exit(2)
+        }
+        do {
+            let client = CDPClient()
+            try await client.connect(wsURL: url)
+            let result = try await client.evaluate(expression: expression)
+            print((result as? String) ?? String(describing: result ?? "nil"))
+            client.close()
+            exit(0)
+        } catch {
+            print("FAIL \(error)")
+            exit(2)
+        }
+    }
+    dispatchMain()
+}
+
+/// 调试：在工作台主页面（page target）里跑一段 JS 并打印结果（`Codeer --eval-main '<js>'`）
+if let index = CommandLine.arguments.firstIndex(of: "--eval-main"),
+   index + 1 < CommandLine.arguments.count {
+    let expression = CommandLine.arguments[index + 1]
+    Task {
+        guard let endpoint = await CDPDiscovery.discover(),
+              let main = endpoint.mainTarget,
+              let ws = main.wsURL,
+              let url = URL(string: ws) else {
+            print("FAIL 没有可用的主页面 target")
+            exit(2)
+        }
+        let client = CDPClient()
+        do {
+            try await client.connect(wsURL: url)
+            let result = try await client.evaluate(expression: expression)
+            print((result as? String) ?? String(describing: result ?? "nil"))
+            client.close()
+            exit(0)
+        } catch {
+            print("FAIL \(error)")
+            exit(2)
+        }
+    }
+    dispatchMain()
+}
+
 /// 调试：在聊天内层 iframe 的坐标 (x,y) 派发一次真实点击（`Codeer --tap 100 16`）
 /// 用来验证某个元素在改动后是否真能点动（element.click() 过不了 isTrusted）
 if let index = CommandLine.arguments.firstIndex(of: "--tap"),
@@ -134,6 +224,17 @@ if let index = CommandLine.arguments.firstIndex(of: "--tap"),
             print("FAIL \(error)")
             exit(2)
         }
+    }
+    dispatchMain()
+}
+
+/// 血缘审计 / 存量合并清理：`Codeer --sync-audit [--merge] [--dedupe]`
+if CommandLine.arguments.contains("--sync-audit") {
+    let merge = CommandLine.arguments.contains("--merge")
+    let dedupe = CommandLine.arguments.contains("--dedupe")
+    Task {
+        await SyncAudit.run(merge: merge, dedupe: dedupe)
+        exit(0)
     }
     dispatchMain()
 }

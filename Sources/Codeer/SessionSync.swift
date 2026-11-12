@@ -8,6 +8,16 @@ import os
 ///   暂停时 evaluateOnCallFrame('this') 拿到会话服务对象，立即 resume
 /// - 读：服务内存 Map（_sessions）
 /// - 写：enqueueV2Write → _db.updateItems → broadcastV2 + notifyAgentManager（官方通道，乐观锁）
+/// 一次同步的落点计划
+/// - pairs: 源 conversationId → 目标副本 conversationId
+/// - updated: 走「更新已有副本」的源会话（这些会话的文件树要做合并，不能整目录覆盖）
+struct SyncCopyPlan {
+    var pairs: [(source: String, new: String)]
+    var updated: Set<String>
+
+    var isEmpty: Bool { pairs.isEmpty }
+}
+
 final class SessionSync {
     static let shared = SessionSync()
 
@@ -229,7 +239,9 @@ final class SessionSync {
     ///   - entries: 要复制的会话
     ///   - rawValues: storageId → 原始 value JSON（用于乐观锁 before 与复制基底；_sessions 全量，含目标账号现有副本）
     ///   - targetUserId: 目标账号 uid
-    func copySessions(rawValues: [String: [String: Any]], entries: [SessionEntry], to targetUserId: String) async throws -> [(source: String, new: String)] {
+    func copySessions(rawValues: [String: [String: Any]], entries: [SessionEntry], to targetUserId: String) async throws -> SyncCopyPlan {
+        NSLog("[SessionSync] 开始复制 %d 条会话 → %@（内存会话池 %d 条）",
+              entries.count, targetUserId, rawValues.count)
         try await ensureConnected()
         guard let client, let objectId = currentObjectId() else { throw NativeAuthError.notConnected }
 
@@ -244,6 +256,7 @@ final class SessionSync {
 
         let now = Date().timeIntervalSince1970
         var pairs: [(source: String, new: String)] = []
+        var updated: Set<String> = []
         let changes: [[String: Any]] = entries.compactMap { entry in
             guard var value = rawValues[entry.storageId] else { return nil }
             let targetId: String
@@ -252,6 +265,7 @@ final class SessionSync {
                 // 已有副本：走更新（保留副本 conversationId，用其当前 rawValue 作乐观锁 before）
                 targetId = existing.copyId
                 before = existing.raw
+                updated.insert(entry.conversationId)
             } else {
                 // 首次复制：新 conversationId，before 置 null
                 targetId = UUID().uuidString.lowercased()
@@ -269,7 +283,7 @@ final class SessionSync {
             pairs.append((source: entry.conversationId, new: targetId))
             return ["id": targetId, "before": before, "after": value] as [String: Any]
         }
-        guard !changes.isEmpty else { return [] }
+        guard !changes.isEmpty else { return SyncCopyPlan(pairs: [], updated: []) }
 
         let value = try await callOnService(
             client: client, objectId: objectId,
@@ -282,7 +296,7 @@ final class SessionSync {
         let newCount = changes.filter { ($0["before"] as? NSNull) != nil }.count
         let updatedCount = changes.count - newCount
         NSLog("[SessionSync] 已写入 %d 条会话到 %@（新建 %d，更新 %d）", changed, targetUserId, newCount, updatedCount)
-        return pairs
+        return SyncCopyPlan(pairs: pairs, updated: updated)
     }
 
     // MARK: - 会话文件树复制（CodeBuddyExtension/Data/<uid>/CodeBuddyIDE/<uid>/…）
@@ -296,13 +310,18 @@ final class SessionSync {
     }
 
     /// 把源会话的内容目录复制到目标账号树（新 conversationId），JSON 内 sessionId/conversationId 重绑
-    func copySessionFiles(sourceUid: String, targetUid: String, pairs: [(source: String, new: String)]) throws {
+    /// - 新建副本：整目录复制（源为准）
+    /// - 更新已有副本：`history` 走 **消息级合并**（两边内容并集按时间排序），其余目录仍按源覆盖
+    func copySessionFiles(sourceUid: String, targetUid: String, plan: SyncCopyPlan) throws {
         let fm = FileManager.default
         let srcRoot = Self.ideRoot(sourceUid)
         let dstRoot = Self.ideRoot(targetUid)
         var copiedFiles = 0
+        NSLog("[SessionSync] 文件树复制：源 %@（%@），目标 %@，%d 条会话（其中合并 %d）",
+              srcRoot.path, fm.fileExists(atPath: srcRoot.path) ? "存在" : "不存在",
+              dstRoot.path, plan.pairs.count, plan.updated.count)
 
-        for pair in pairs {
+        for pair in plan.pairs {
             for dir in Self.contentDirs {
                 // 在源树的各 project 目录下定位源会话目录
                 let projectRoot = srcRoot.appendingPathComponent(dir)
@@ -314,8 +333,25 @@ final class SessionSync {
                         .appendingPathComponent(dir)
                         .appendingPathComponent(projectDir.lastPathComponent)
                         .appendingPathComponent(pair.new)
-                    try fm.createDirectory(at: dstConv, withIntermediateDirectories: true)
-                    copiedFiles += try Self.copyTree(from: srcConv, to: dstConv, rebindOld: pair.source, rebindNew: pair.new)
+                    if dir == "history", plan.updated.contains(pair.source), fm.fileExists(atPath: dstConv.path) {
+                        // 更新已有副本：合并消息，两边都不丢
+                        let stats = try Self.mergeConversation(
+                            sourceDir: srcConv, targetDir: dstConv,
+                            rebindOld: pair.source, rebindNew: pair.new
+                        )
+                        copiedFiles += stats.copiedFiles
+                        NSLog("[SessionSync] 已合并「%@」：源 %d + 目标 %d（共有 %d，仅副本 %d）→ %d 条",
+                              String(pair.new.prefix(8)), stats.source, stats.target,
+                              stats.common, stats.target - stats.common, stats.result)
+                        // 列表排序靠项目 index 的 lastMessageAt，合并后必须往前推
+                        Self.touchProjectIndex(
+                            projectIndexURL: dstConv.deletingLastPathComponent().appendingPathComponent("index.json"),
+                            convId: pair.new
+                        )
+                    } else {
+                        try fm.createDirectory(at: dstConv, withIntermediateDirectories: true)
+                        copiedFiles += try Self.copyTree(from: srcConv, to: dstConv, rebindOld: pair.source, rebindNew: pair.new)
+                    }
                     // 登记进项目级 index.json（UI 历史列表的数据源，缺了列表不显示）
                     Self.registerInProjectIndex(
                         sourceIndexURL: projectDir.appendingPathComponent("index.json"),
@@ -326,6 +362,190 @@ final class SessionSync {
             }
         }
         NSLog("[SessionSync] 会话文件树复制完成：%d 个文件", copiedFiles)
+    }
+
+    /// 删除会话（走官方写通道：after=null → 打 deletedAt + 广播，IDE 列表立即消失）
+    /// 用于清掉「同账号同一血缘」的重复副本
+    func deleteSessions(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        try await ensureConnected()
+        guard let client, let objectId = currentObjectId() else { throw NativeAuthError.notConnected }
+        let (_, raw) = try await listSessions()
+        var changes: [[String: Any]] = []
+        for id in ids {
+            guard let current = raw[id] else {
+                NSLog("[SessionSync] 跳过删除（会话池里没有）：%@", id)
+                continue
+            }
+            if let status = current["status"] as? String, status == "Working" || status == "Planning" {
+                throw NativeAuthError.evalFailed("会话正在运行，不能删除：\(id.prefix(8))")
+            }
+            changes.append(["id": id, "before": current, "after": NSNull()])
+        }
+        guard !changes.isEmpty else { return }
+        let value = try await callOnService(
+            client: client, objectId: objectId,
+            fn: Self.writeNativeSessionsSource,
+            arguments: [changes], awaitPromise: true
+        )
+        guard let dict = value as? [String: Any], let changed = dict["changed"] as? Int else {
+            throw NativeAuthError.evalFailed("删除未确认")
+        }
+        NSLog("[SessionSync] 已删除 %d 条会话", changed)
+    }
+
+    // MARK: - 消息级合并
+
+    struct MergeStats {
+        var source = 0      // 源消息条数
+        var target = 0      // 目标副本原消息条数
+        var common = 0      // 两边共有（同 message id）
+        var result = 0      // 合并后总条数
+        var copiedFiles = 0 // 补写进目标的文件数
+    }
+
+    /// 合并一条会话：把源的消息并集按 createdAt 升序写进目标副本的 messages/ 与 index.json。
+    /// 两边同 id 的消息是同一份（副本最初就是整目录复制的），只补缺、不重写。
+    static func mergeConversation(sourceDir: URL, targetDir: URL, rebindOld: String, rebindNew: String) throws -> MergeStats {
+        let fm = FileManager.default
+        // 必须带 fractionalSeconds：消息里的时间是 "2026-10-14T14:03:31.133Z"，
+        // 默认 ISO8601DateFormatter 解析不了毫秒 → 全部拿 nil → 排序退化成拼接
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        func readIndex(_ dir: URL) -> (messages: [[String: Any]], requests: [[String: Any]], raw: [String: Any]) {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return ([], [], ["messages": [[String: Any]](), "requests": [[String: Any]]()])
+            }
+            return (obj["messages"] as? [[String: Any]] ?? [], obj["requests"] as? [[String: Any]] ?? [], obj)
+        }
+
+        func messageTime(_ convDir: URL, _ id: String) -> Double? {
+            let file = convDir.appendingPathComponent("messages").appendingPathComponent(id + ".json")
+            guard let data = try? Data(contentsOf: file),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            if let s = obj["createdAt"] as? String {
+                if let d = iso.date(from: s) ?? isoPlain.date(from: s) { return d.timeIntervalSince1970 }
+                // 兜底：有些记录是 "2026-10-14 14:03:31" 这种
+                let df = DateFormatter()
+                df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                if let d = df.date(from: s) { return d.timeIntervalSince1970 }
+            }
+            if let n = obj["createdAt"] as? Double { return n > 1e12 ? n / 1000 : n }
+            return nil
+        }
+
+        let src = readIndex(sourceDir)
+        let dst = readIndex(targetDir)
+        var stats = MergeStats()
+        stats.source = src.messages.count
+        stats.target = dst.messages.count
+
+        let srcMsgs = sourceDir.appendingPathComponent("messages")
+        let dstMsgs = targetDir.appendingPathComponent("messages")
+        try fm.createDirectory(at: dstMsgs, withIntermediateDirectories: true)
+
+        var targetIds = Set(dst.messages.compactMap { $0["id"] as? String })
+        stats.common = src.messages.reduce(0) { acc, m in
+            ((m["id"] as? String).map { targetIds.contains($0) } ?? false) ? acc + 1 : acc
+        }
+
+        // 1. 补写源里目标缺的消息文件（id 重绑同 copyTree）
+        for msg in src.messages {
+            guard let id = msg["id"] as? String, !targetIds.contains(id) else { continue }
+            let from = srcMsgs.appendingPathComponent(id + ".json")
+            let to = dstMsgs.appendingPathComponent(id + ".json")
+            guard fm.fileExists(atPath: from.path), !fm.fileExists(atPath: to.path) else { continue }
+            try copyFileReBinding(from: from, to: to, old: rebindOld, new: rebindNew)
+            stats.copiedFiles += 1
+        }
+
+        // 2. 消息顺序：按 createdAt 升序；缺时间戳的排在后面按原顺序
+        var merged: [(msg: [String: Any], time: Double, seq: Int)] = []
+        var seq = 0
+        for m in dst.messages {
+            guard let id = m["id"] as? String else { continue }
+            merged.append((m, messageTime(targetDir, id) ?? .greatestFiniteMagnitude, seq))
+            seq += 1
+        }
+        let dstOnlyIds = targetIds
+        for m in src.messages {
+            guard let id = m["id"] as? String, !dstOnlyIds.contains(id) else { continue }
+            merged.append((m, messageTime(sourceDir, id) ?? .greatestFiniteMagnitude, seq))
+            seq += 1
+        }
+        merged.sort { a, b in a.time == b.time ? a.seq < b.seq : a.time < b.time }
+        stats.result = merged.count
+
+        // 3. 请求（每轮对话）按 id 并集，按该请求最早一条消息的时间排序
+        var reqTime: [String: Double] = [:]
+        func requestTime(_ r: [String: Any], _ convDir: URL) -> Double {
+            let ids = (r["messages"] as? [String]) ?? []
+            return ids.compactMap { messageTime(convDir, $0) }.min() ?? .greatestFiniteMagnitude
+        }
+        var reqMap: [String: [String: Any]] = [:]
+        var reqSeq: [String: Int] = [:]
+        var rseq = 0
+        for r in dst.requests {
+            guard let id = r["id"] as? String, reqMap[id] == nil else { continue }
+            reqMap[id] = r
+            reqSeq[id] = rseq; rseq += 1
+            reqTime[id] = requestTime(r, targetDir)
+        }
+        for r in src.requests {
+            guard let id = r["id"] as? String, reqMap[id] == nil else { continue }
+            reqMap[id] = r
+            reqSeq[id] = rseq; rseq += 1
+            reqTime[id] = requestTime(r, sourceDir)
+        }
+        let orderedRequests = reqMap.values.sorted { a, b in
+            let ida = a["id"] as? String ?? "", idb = b["id"] as? String ?? ""
+            let ta = reqTime[ida] ?? .greatestFiniteMagnitude
+            let tb = reqTime[idb] ?? .greatestFiniteMagnitude
+            return ta == tb ? (reqSeq[ida] ?? 0) < (reqSeq[idb] ?? 0) : ta < tb
+        }
+
+        // 4. 写回合并后的 index.json（保留其它键，如 current）
+        var out = dst.raw
+        out["messages"] = merged.map { $0.msg }
+        out["requests"] = orderedRequests
+        let data = try JSONSerialization.data(withJSONObject: out, options: [])
+        try data.write(to: targetDir.appendingPathComponent("index.json"), options: .atomic)
+
+        return stats
+    }
+
+    /// 合并后把项目 index 里该会话的 lastMessageAt 推到现在（列表排序用）
+    static func touchProjectIndex(projectIndexURL: URL, convId: String) {
+        guard let data = try? Data(contentsOf: projectIndexURL),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var convs = obj["conversations"] as? [[String: Any]] else { return }
+        let iso = ISO8601DateFormatter()
+        let now = iso.string(from: Date())
+        var touched = false
+        for index in convs.indices where (convs[index]["id"] as? String) == convId {
+            convs[index]["lastMessageAt"] = now
+            touched = true
+        }
+        guard touched, let out = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        try? out.write(to: projectIndexURL, options: .atomic)
+    }
+
+    /// 单文件复制，.json 解析后重绑 id
+    static func copyFileReBinding(from src: URL, to dst: URL, old: String, new: String) throws {
+        var data = try Data(contentsOf: src)
+        if src.pathExtension.lowercased() == "json",
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            let rebound = rebindIds(obj, old: old, new: new)
+            if let out = try? JSONSerialization.data(withJSONObject: rebound, options: [.sortedKeys]) {
+                data = out
+            }
+        }
+        try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: dst, options: .atomic)
     }
 
     /// 把副本条目登记进目标账号项目级 index.json 的 conversations 数组（UI 历史列表的数据源）
@@ -423,13 +643,26 @@ final class SessionSync {
     /// 写入方法本体（照 WorkDaddy writeNativeSessions：乐观锁 + 官方写通道 + 广播）
     private static let writeNativeSessionsSource = """
     async function(changes) {
+      // 规范化 JSON（键排序）：客户端把 before 从 Swift 字典重新序列化回来，键顺序与现场不同，
+      // 直接用 JSON.stringify 比对必然不等 → 更新路径 100% 报「会话已变化」
+      const canon = (v) => {
+        if (v === null || typeof v !== 'object') return JSON.stringify(v);
+        if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+        return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
+      };
       return this.enqueueV2Write(async () => {
         if (!this._db || !(this._sessions instanceof Map)) throw new Error('会话存储尚未就绪');
         const updates = new Map();
         for (const change of changes) {
           const current = this._sessions.get(change.id);
           if (current && ['Working','Planning'].includes(current.status)) throw new Error('会话正在运行，请完成后重试');
-          if (JSON.stringify(current || null) !== JSON.stringify(change.before || null)) throw new Error('会话已变化，请刷新后重试');
+          if (canon(current || null) !== canon(change.before || null)) {
+            const now = Object.keys(current || {});
+            const seen = Object.keys(change.before || {});
+            const extra = now.filter((k) => !seen.includes(k)).slice(0, 6).join(',');
+            const lost = seen.filter((k) => !now.includes(k)).slice(0, 6).join(',');
+            throw new Error('会话已变化，请刷新后重试［多出:' + extra + ' 缺少:' + lost + '］');
+          }
           const value = change.after ? {...current, ...change.after} : {...current, deletedAt:Date.now(), updatedAt:Date.now()};
           if (change.after && change.after.deletedAt == null) delete value.deletedAt;
           value.conversationId = change.id;
@@ -460,8 +693,14 @@ final class SessionSync {
             "returnByValue": true,
             "awaitPromise": awaitPromise,
         ]))
-        if inner["exceptionDetails"] != nil {
-            throw NativeAuthError.evalFailed("会话服务调用被拒绝")
+        if let exception = inner["exceptionDetails"] as? [String: Any] {
+            // 把 JS 侧真实异常带出来：只有「被拒绝」四个字时排查全靠猜
+            let detail = (exception["exception"] as? [String: Any])?["description"] as? String
+                ?? exception["text"] as? String
+                ?? "无详情"
+            let firstLine = detail.split(separator: "\n").first.map(String.init) ?? detail
+            NSLog("[SessionSync] 会话服务调用异常（%@）：%@", String(fn.prefix(40)), String(detail.prefix(600)))
+            throw NativeAuthError.evalFailed("会话服务调用被拒绝：\(String(firstLine.prefix(140)))")
         }
         guard let resultObj = inner["result"] as? [String: Any] else { return nil }
         return resultObj["value"]

@@ -232,8 +232,9 @@ if let index = CommandLine.arguments.firstIndex(of: "--tap"),
 if CommandLine.arguments.contains("--sync-audit") {
     let merge = CommandLine.arguments.contains("--merge")
     let dedupe = CommandLine.arguments.contains("--dedupe")
+    let consolidate = CommandLine.arguments.contains("--consolidate")
     Task {
-        await SyncAudit.run(merge: merge, dedupe: dedupe)
+        await SyncAudit.run(merge: merge, dedupe: dedupe, consolidate: consolidate)
         exit(0)
     }
     dispatchMain()

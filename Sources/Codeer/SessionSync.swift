@@ -211,6 +211,8 @@ final class SessionSync {
         var rawValues: [String: [String: Any]] = [:]
         for item in items {
             guard let key = item["key"] as? String, key.hasPrefix("session:"),
+                  // 软删除的会话不进列表（页面里会显示成一堆同名条目）
+                  !(item["value"] as? String ?? "").contains("\"deletedAt\":"),
                   let valueJson = item["value"] as? String,
                   let data = valueJson.data(using: .utf8),
                   let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -250,8 +252,15 @@ final class SessionSync {
         var existingCopies: [String: (copyId: String, raw: [String: Any])] = [:]
         for (cid, v) in rawValues {
             guard (v["userId"] as? String) == targetUserId,
+                  v["deletedAt"] == nil,
                   let originalId = v["originalId"] as? String, !originalId.isEmpty else { continue }
             existingCopies[originalId] = (cid, v)
+        }
+        // 账本优先：IDE 会把 originalId 丢掉，只靠它会出现「同一会话反复新建副本」
+        for entry in entries {
+            guard let copied = LineageStore.shared.copyConvId(targetUid: targetUserId, sourceConvId: entry.conversationId),
+                  let raw = rawValues[copied], raw["deletedAt"] == nil else { continue }
+            existingCopies[entry.conversationId] = (copied, raw)
         }
 
         let now = Date().timeIntervalSince1970
@@ -296,6 +305,16 @@ final class SessionSync {
         let newCount = changes.filter { ($0["before"] as? NSNull) != nil }.count
         let updatedCount = changes.count - newCount
         NSLog("[SessionSync] 已写入 %d 条会话到 %@（新建 %d，更新 %d）", changed, targetUserId, newCount, updatedCount)
+        // 记血缘账本：下次同步直接命中，不再依赖 IDE 的 originalId
+        for entry in entries {
+            guard let pair = pairs.first(where: { $0.source == entry.conversationId }) else { continue }
+            LineageStore.shared.record(
+                targetUid: targetUserId,
+                sourceUid: entry.userId,
+                sourceConvId: entry.conversationId,
+                copyConvId: pair.new
+            )
+        }
         return SyncCopyPlan(pairs: pairs, updated: updated)
     }
 

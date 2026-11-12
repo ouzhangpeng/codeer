@@ -293,10 +293,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sessionSelection.formIntersection(ids)
                 sessionListLoaded = true
                 // 同步到浮窗 model（如果已打开或缓存过 model）
+                // 副本（由本工具同步出来的）标题加后缀，避免和源会话在列表里分不清
+                let copyIds = LineageStore.shared.copyIds()
                 let panelEntries = entries.map { e in
                     SessionSyncPanelModel.Entry(
                         id: e.storageId,
-                        title: e.title,
+                        title: copyIds.contains(e.conversationId) ? "\(e.title)（副本）" : e.title,
                         updatedAt: e.updatedAt,
                         userId: e.userId,
                         isBusy: e.isBusy

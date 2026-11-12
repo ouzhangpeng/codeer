@@ -92,7 +92,7 @@ enum SyncAudit {
         return out
     }
 
-    static func run(merge: Bool, dedupe: Bool) async {
+    static func run(merge: Bool, dedupe: Bool, consolidate: Bool = false) async {
         let refs = scan()
         var list = pairs(refs)
         print("扫到会话 \(refs.count) 条，血缘对 \(list.count) 组\n")
@@ -164,6 +164,147 @@ enum SyncAudit {
             }
         }
         if merge { print("\n合并 \(mergeTargets.count) 组") }
+        if consolidate { await Self.consolidate(refs) }
+    }
+
+    /// 从会话库读 conversationId → originalId（含软删）；IDE 会丢字段，这里只是补充来源
+    static func dbLineage() -> [String: String] {
+        let db = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/CodeBuddy CN/codebuddy-sessions.vscdb")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [
+            "file:\(db.path)?mode=ro&immutable=1",
+            "select json_extract(value,'$.conversationId')||'|'||ifnull(json_extract(value,'$.originalId'),'') from ItemTable where key like 'session:%';",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        do { try process.run() } catch { return [:] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return [:] }
+        var map: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let id = String(parts[0]), oid = String(parts[1])
+            if !oid.isEmpty, oid != id { map[id] = oid }
+        }
+        return map
+    }
+
+    struct DbSession {
+        let uid: String
+        let convId: String
+        let originalId: String?
+    }
+
+    /// 会话库里的全部会话（含软删），用于找「有记录没目录」的空壳副本
+    static func dbSessions() -> [DbSession] {
+        let db = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/CodeBuddy CN/codebuddy-sessions.vscdb")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = [
+            "file:\(db.path)?mode=ro&immutable=1",
+            "select ifnull(json_extract(value,'$.userId'),'')||'|'||ifnull(json_extract(value,'$.conversationId'),'')||'|'||ifnull(json_extract(value,'$.originalId'),'')||'|'||ifnull(json_extract(value,'$.deletedAt'),'') from ItemTable where key like 'session:%';",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        do { try process.run() } catch { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        var out: [DbSession] = []
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
+            guard parts.count == 4, String(parts[3]).isEmpty else { continue }   // 跳过软删
+            let oid = String(parts[2])
+            out.append(DbSession(uid: String(parts[0]), convId: String(parts[1]), originalId: oid.isEmpty ? nil : oid))
+        }
+        return out
+    }
+
+    /// 把会话按「血缘根」分组（同一原始会话在各账号下的所有副本算一组）
+    static func groupedByRoot(_ refs: [ConvRef], lineage: [String: String]) -> [String: [ConvRef]] {
+        var groups: [String: [ConvRef]] = [:]
+        for ref in refs {
+            var root = ref.convId
+            var guardCount = 0
+            while let parent = lineage[root], parent != root, guardCount < 6 {
+                root = parent
+                guardCount += 1
+            }
+            groups["\(ref.uid)|\(root)", default: []].append(ref)
+        }
+        return groups
+    }
+
+    /// 收敛：每个账号同一血缘只留一条（消息最多），其余先合并内容再删除
+    static func consolidate(_ refs: [ConvRef]) async {
+        var lineage = dbLineage()
+        for ref in refs where ref.originalId != nil {
+            lineage[ref.convId] = ref.originalId!
+        }
+        // 账本里的副本也要认（IDE 丢字段时唯一来源）
+        for ref in refs {
+            if let src = LineageStore.shared.records(targetUid: ref.uid).first(where: { $0.copyConvId == ref.convId }) {
+                lineage[ref.convId] = src.sourceConvId
+            }
+        }
+
+        let groups = groupedByRoot(refs, lineage: lineage)
+        var mergedGroups = 0, deleted = 0
+        for (key, group) in groups where group.count > 1 {
+            let uid = String(key.split(separator: "|")[0])
+            let root = String(key.split(separator: "|", maxSplits: 1)[1])
+            // 原始会话（root 本体）永远保留；没有本体时保留消息最多的一条
+            let sorted = group.sorted { messageIds($0.convDir).count > messageIds($1.convDir).count }
+            let keeper = group.first(where: { $0.convId == root }) ?? sorted[0]
+            let extras = group.filter { $0.convId != keeper.convId }
+            print("\n血缘收敛（\(uid.prefix(8))）：保留 \(keeper.convId.prefix(8))[\(messageIds(keeper.convDir).count)条]")
+            for extra in extras {
+                let before = messageIds(extra.convDir).count
+                do {
+                    let stats = try SessionSync.mergeConversation(
+                        sourceDir: extra.convDir, targetDir: keeper.convDir,
+                        rebindOld: extra.convId, rebindNew: keeper.convId
+                    )
+                    print("  合并 \(extra.convId.prefix(8))[\(before)条] → 保留项现有 \(stats.result) 条")
+                } catch {
+                    print("  合并 \(extra.convId.prefix(8)) 失败：\(error.localizedDescription)")
+                    continue
+                }
+                do {
+                    try await SessionSync.shared.deleteSessions(ids: [extra.convId])
+                    moveToTrash(extra)
+                    removeFromProjectIndex(extra)
+                    LineageStore.shared.forgetCopy(copyConvId: extra.convId)
+                    deleted += 1
+                    print("  已删除 \(extra.convId.prefix(8))")
+                } catch {
+                    print("  删除 \(extra.convId.prefix(8)) 失败：\(error.localizedDescription)")
+                }
+            }
+            mergedGroups += 1
+        }
+        // 空壳副本：库里有记录（originalId 非空）但目录不存在——同步时源目录没找到留下的
+        let existing = Set(refs.map { $0.convId })
+        let orphans = dbSessions().filter { $0.originalId != nil && !existing.contains($0.convId) }
+        if !orphans.isEmpty {
+            print("\n空壳副本 \(orphans.count) 条（无历史目录）：")
+            for orphan in orphans {
+                print("  \(orphan.uid.prefix(8))/\(orphan.convId.prefix(8))")
+                do {
+                    try await SessionSync.shared.deleteSessions(ids: [orphan.convId])
+                    LineageStore.shared.forgetCopy(copyConvId: orphan.convId)
+                    deleted += 1
+                } catch {
+                    print("    删除失败：\(error.localizedDescription)")
+                }
+            }
+        }
+        print("\n收敛完成：\(mergedGroups) 组，删除 \(deleted) 条")
     }
 
     static func moveToTrash(_ ref: ConvRef) {

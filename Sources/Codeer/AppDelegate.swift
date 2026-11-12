@@ -295,12 +295,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // 同步到浮窗 model（如果已打开或缓存过 model）
                 // 只列「当前账号」的会话：同步是「当前账号 → 另一个账号」，
                 // 把别的账号的会话列出来既会选错，也会在目标账号里造出同账号副本
-                let copyIds = LineageStore.shared.copyIds()
                 let ownEntries = entries.filter { $0.userId == current?.uid }
                 let panelEntries = ownEntries.map { e in
                     SessionSyncPanelModel.Entry(
                         id: e.storageId,
-                        title: copyIds.contains(e.conversationId) ? "\(e.title)（副本）" : e.title,
+                        title: e.title,
                         updatedAt: e.updatedAt,
                         userId: e.userId,
                         isBusy: e.isBusy

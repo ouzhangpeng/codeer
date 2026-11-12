@@ -15,6 +15,7 @@
 #   codeer --relaunch      # 以调试模式重启 CodeBuddy（会关闭并重开 IDE，会话自动恢复）
 #   codeer --rebuild       # 重新编译（改了 Swift 代码后用）并重启 Codeer
 #   codeer --rebuild-app   # 重新生成 .app bundle（Info.plist/binary 变动时）
+#   codeer --patch-genie   # 重打 genie 账号菜单补丁（IDE 每次升级后会丢）
 #
 # 日志：/tmp/codeer-run.log
 
@@ -172,6 +173,11 @@ EOF
     start
     exit 0
     ;;
+  --patch-genie)
+    # IDE 升级会覆盖 genie 扩展的账号菜单补丁，升级后重跑一次再重启 IDE
+    node "$PROJECT_DIR/tools/genie-account-patch.js"
+    exit $?
+    ;;
   --rebuild-app)
     if [ -d "$APP_DIR" ]; then
       rm -rf "$APP_DIR"
@@ -185,7 +191,7 @@ EOF
     exit 0
     ;;
   *)
-    echo "未知参数：$1（可用：--stop --status --log --relaunch --rebuild --rebuild-app）"
+    echo "未知参数：$1（可用：--stop --status --log --relaunch --rebuild --rebuild-app --patch-genie）"
     exit 1
     ;;
 esac

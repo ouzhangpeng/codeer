@@ -419,7 +419,9 @@ enum CDPProbe {
             return ((t ? t.textContent : el.textContent) || '').trim().slice(0, 120);
           }).filter(t => t.length > 0);
           let question = '';
-          const root = (() => {
+          // 容器：找包含所有选项的最小 question-floating 容器（用于多选标志检测）
+          let root = null;
+          {
             let best = null;
             for (const el of d.querySelectorAll('div,section')) {
               if (el.querySelectorAll('[class*="optionText"]').length >= options.length) {
@@ -432,9 +434,13 @@ enum CDPProbe {
               if (cls.includes('question-floating-module_') && !cls.includes('option')) break;
               card = card.parentElement;
             }
-            return card && card !== d.body ? card : best;
-          })();
-          if (root) {
+            root = card && card !== d.body ? card : best;
+          }
+          // 5.0.0 / 4.12.x 都有 questionText 元素，直接取题干最准（避免克隆把「跳过/完成」按钮带进去）
+          const qTextEl = d.querySelector('[class*="questionText"]');
+          if (qTextEl && (qTextEl.textContent || '').trim()) {
+            question = (qTextEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          } else if (root) {
             const clone = root.cloneNode(true);
             clone.querySelectorAll('[class*="optionItem"],[class*="optionLetter"],[class*="optionsWrapper"],[class*="option_"]').forEach(e => e.remove());
             question = (clone.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -485,14 +491,17 @@ enum CDPProbe {
       const f = document.querySelector('iframe');
       const d = f && f.contentDocument;
       if (!d) return JSON.stringify({ err: 'no-doc' });
-      const btn = d.querySelector('[class*="continueBtn"]');
+      // 5.0.0：提交按钮是 footerActions 里的 primaryBtn（aria-label=提交），不再是 continueBtn
+      let btn = d.querySelector('[class*="continueBtn"]');
+      if (!btn) btn = d.querySelector('[class*="primaryBtn"][aria-label="提交"]');
+      if (!btn) btn = d.querySelector('[class*="footerActions"] [class*="primaryBtn"]');
       if (!btn) return JSON.stringify({ err: 'no-btn' });
       btn.scrollIntoView({ block: 'center' });
       const r = btn.getBoundingClientRect();
       return JSON.stringify({
         x: Math.round(r.left + r.width / 2),
         y: Math.round(r.top + r.height / 2),
-        disabled: String(btn.className).includes('disabled'),
+        disabled: String(btn.className).includes('disabled') || btn.disabled === true || btn.getAttribute('disabled') !== null,
       });
     })()
     """#

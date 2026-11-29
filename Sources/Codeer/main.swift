@@ -368,6 +368,10 @@ if CommandLine.arguments.contains("--feishu-card-test") {
     dispatchMain()
 }
 
+// 日志重定向：GUI 模式（open -a 启动）下系统把 stdout/stderr 丢到 /dev/null，
+// 这里强制把 stderr（NSLog 输出）重定向到文件，保证 codeer --log 可用
+freopen("/tmp/codeer-run.log", "a", stderr)
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

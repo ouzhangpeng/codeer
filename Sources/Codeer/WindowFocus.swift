@@ -7,6 +7,7 @@ enum CodeerPrefs {
     private static let escalateKey = "codeer.timeoutEscalation"
     private static let autoRunKey = "codeer.autoRunOnTimeout"
     private static let dangerKey = "codeer.dangerGuard"
+    private static let awayKey = "codeer.awayFromDesktop"
 
     /// codeer 卡上操作完成后是否自动跳回对应工作区（默认 false——用户点了开关才跳）
     static var focusAfterAction: Bool {
@@ -30,6 +31,12 @@ enum CodeerPrefs {
     static var dangerGuard: Bool {
         get { UserDefaults.standard.bool(forKey: dangerKey) }
         set { UserDefaults.standard.set(newValue, forKey: dangerKey) }
+    }
+
+    /// 不在电脑前（默认关）：开启后待处理不弹刘海卡，直接发飞书在手机确认，且不自动运行
+    static var awayFromDesktop: Bool {
+        get { UserDefaults.standard.bool(forKey: awayKey) }
+        set { UserDefaults.standard.set(newValue, forKey: awayKey) }
     }
 }
 

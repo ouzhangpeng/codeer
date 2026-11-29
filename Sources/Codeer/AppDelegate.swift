@@ -216,6 +216,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dangerToggle.isEnabled = CodeerPrefs.timeoutEscalation && CodeerPrefs.autoRunOnTimeout
         menu.addItem(dangerToggle)
 
+        let awayToggle = NSMenuItem(
+            title: "不在电脑前（待处理直接飞书，不弹卡）",
+            action: #selector(toggleAwayFromDesktop(_:)),
+            keyEquivalent: ""
+        )
+        awayToggle.target = self
+        awayToggle.state = CodeerPrefs.awayFromDesktop ? .on : .off
+        menu.addItem(awayToggle)
+
         menu.addItem(.separator())
 
         let restart = NSMenuItem(title: "重启监视", action: #selector(restartMonitor(_:)), keyEquivalent: "")
@@ -361,6 +370,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleDangerGuard(_ sender: NSMenuItem) {
         CodeerPrefs.dangerGuard.toggle()
         sender.state = CodeerPrefs.dangerGuard ? .on : .off
+    }
+
+    @objc private func toggleAwayFromDesktop(_ sender: NSMenuItem) {
+        CodeerPrefs.awayFromDesktop.toggle()
+        sender.state = CodeerPrefs.awayFromDesktop ? .on : .off
     }
 
     /// 打开积分看板浮窗（各账号积分 / 用量统计 / 过期提醒）

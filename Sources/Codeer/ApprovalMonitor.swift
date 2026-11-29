@@ -27,6 +27,12 @@ final class ApprovalMonitor {
     private var escalatedReminded: Set<String> = []
     private var escalatedDangerWarned: Set<String> = []
     private var autoRunAttempts: [String: (count: Int, last: Date)] = [:]
+    /// 后台对话提示卡已自动「切过去处理」过的 item.id（防重复切）
+    private var backgroundAutoSwitched: Set<String> = []
+    /// 已自动切过去、但确认框尚未处理完的会话 key（targetId8|tabName）；处理完前不再二次自动切
+    private var autoSwitchedWaiting: Set<String> = []
+    /// 从后台切过来产生的卡 id：跳过 5 分钟等待，立即发飞书按钮卡
+    private var instantFeishuItems: Set<String> = []
     /// 超时提醒的本机桌面通知回调（AppDelegate 接到 notify）
     var onEscalate: ((String) -> Void)?
     private var loop: Task<Void, Never>?
@@ -266,6 +272,14 @@ final class ApprovalMonitor {
         Task { @MainActor in panel.update(items: all) }
     }
 
+    /// 后台卡的会话 key：targetId8|tabName（与 ignoredBackgroundTabs 同格式）
+    private func backgroundKey(of item: PendingItem) -> String? {
+        guard item.id.hasPrefix("background:") else { return nil }
+        let tabName = String(item.id.dropFirst("background:XXXXXXXX:".count))
+        guard let tid = stateLock.withLock({ itemTargets[item.id] }) else { return nil }
+        return "\(tid.prefix(8))|\(tabName)"
+    }
+
     /// 选项卡「自定义输入」→ 远程聚焦 IDE 输入框并跳转窗口（卡片保留）
     func decideCustomInput(item: PendingItem) {
         let pair: (String, ChatTarget)? = stateLock.withLock {
@@ -317,9 +331,33 @@ final class ApprovalMonitor {
         escalatedReminded.formIntersection(live)
         escalatedDangerWarned.formIntersection(live)
         autoRunAttempts = autoRunAttempts.filter { live.contains($0.key) }
+        instantFeishuItems.formIntersection(live)
         // 待办已经消失（本机点了/自动运行了/IDE 侧自己消失）：顺手结案飞书上那张卡
         FeishuBridge.shared.resolveMissing(live: live, reason: "已在 Codeer 处理")
-        guard CodeerPrefs.timeoutEscalation else { return }
+
+        // 后台对话提示卡：半分钟没人点，自动切过去处理（独立于超时升级开关）
+        // 防循环：① 已有前台待处理卡(confirm/options)时暂停切换——一次只切一个会话，
+        //          否则切 A 后 A 弹确认框，再切 B 会把 A 挤回后台、A 的后台卡又复活 → A/B 无限互切；
+        //         ② 已切过但未处理完的会话不再二次切（防用户切走被反复拽回）
+        backgroundAutoSwitched.formIntersection(live)
+        let hasForegroundPending = items.contains { $0.kind == "confirm" || $0.kind == "options" }
+        if !hasForegroundPending {
+            let autoSwitchNow = Date()
+            for item in items where item.kind == "background" {
+                let age = autoSwitchNow.timeIntervalSince(item.since)
+                guard let key = backgroundKey(of: item),
+                      age >= EscalationPolicy.backgroundAutoSwitchAfter,
+                      !backgroundAutoSwitched.contains(item.id),
+                      !autoSwitchedWaiting.contains(key) else { continue }
+                backgroundAutoSwitched.insert(item.id)
+                autoSwitchedWaiting.insert(key)
+                NSLog("[ApprovalMonitor] 后台对话 %.0fs 未点击，自动切过去处理：%@", age, item.summary)
+                handleBackgroundAction(option: "切过去处理", item: item)
+            }
+        }
+
+        let away = CodeerPrefs.awayFromDesktop
+        guard CodeerPrefs.timeoutEscalation || away else { return }
 
         let now = Date()
         for item in items {
@@ -335,10 +373,18 @@ final class ApprovalMonitor {
                 sinceLastAttempt: now.timeIntervalSince(attempt.last)
             )
 
-            // ① 5 分钟：发飞书（同一张卡只发一次）
-            if step.remind, !escalatedReminded.contains(item.id) {
+            // ① 飞书提醒（同一张卡只发一次）：默认 5 分钟超时触发；
+            //    从后台切过来的卡（instantFeishuItems）立即触发，不等 5 分钟
+            let instant = instantFeishuItems.contains(item.id)
+            if (step.remind || instant || away), !escalatedReminded.contains(item.id) {
                 escalatedReminded.insert(item.id)
-                NSLog("[ApprovalMonitor] 超时提醒（%.0fs 未处理）：%@", age, String(item.id.prefix(60)))
+                if away {
+                    NSLog("[ApprovalMonitor] 不在电脑前，直接飞书（%.0fs）：%@", age, String(item.id.prefix(60)))
+                } else if instant {
+                    NSLog("[ApprovalMonitor] 后台切过来源，立即飞书确认（%.0fs）：%@", age, String(item.id.prefix(60)))
+                } else {
+                    NSLog("[ApprovalMonitor] 超时提醒（%.0fs 未处理）：%@", age, String(item.id.prefix(60)))
+                }
                 onEscalate?(EscalationText.shortNotice(for: item))
                 let text = EscalationText.reminder(for: item, age: age)
                 if let options = askOptions(for: item) {
@@ -370,29 +416,32 @@ final class ApprovalMonitor {
             }
 
             // ② 10 分钟：只有确认框有「默认选择运行」的语义，选项卡/输入类不代答
-            switch step.action {
-            case .block:
-                guard !escalatedDangerWarned.contains(item.id) else { continue }
-                escalatedDangerWarned.insert(item.id)
-                NSLog("[ApprovalMonitor] 危险命令保护命中，不自动运行：%@", String(item.id.prefix(60)))
-                FeishuNudge.send(
-                    key: FeishuNudge.makeKey(item: item, suffix: "w"),
-                    text: EscalationText.dangerBlocked(for: item)
-                )
-                onEscalate?("危险命令未自动运行（\(item.projectName)）")
-            case .run:
-                autoRunAttempts[item.id] = (attempt.count + 1, now)
-                NSLog("[ApprovalMonitor] 超时自动运行（第 %d 次，%.0fs 未处理）：%@",
-                      attempt.count + 1, age, String(item.id.prefix(60)))
-                decide(allow: true, item: item)
-                if attempt.count == 0 {
+            //    不在电脑前时不自动运行——等手机飞书确认
+            if !away {
+                switch step.action {
+                case .block:
+                    guard !escalatedDangerWarned.contains(item.id) else { continue }
+                    escalatedDangerWarned.insert(item.id)
+                    NSLog("[ApprovalMonitor] 危险命令保护命中，不自动运行：%@", String(item.id.prefix(60)))
                     FeishuNudge.send(
-                        key: FeishuNudge.makeKey(item: item, suffix: "a"),
-                        text: EscalationText.autoRan(for: item)
+                        key: FeishuNudge.makeKey(item: item, suffix: "w"),
+                        text: EscalationText.dangerBlocked(for: item)
                     )
+                    onEscalate?("危险命令未自动运行（\(item.projectName)）")
+                case .run:
+                    autoRunAttempts[item.id] = (attempt.count + 1, now)
+                    NSLog("[ApprovalMonitor] 超时自动运行（第 %d 次，%.0fs 未处理）：%@",
+                          attempt.count + 1, age, String(item.id.prefix(60)))
+                    decide(allow: true, item: item)
+                    if attempt.count == 0 {
+                        FeishuNudge.send(
+                            key: FeishuNudge.makeKey(item: item, suffix: "a"),
+                            text: EscalationText.autoRan(for: item)
+                        )
+                    }
+                case .none:
+                    break
                 }
-            case .none:
-                break
             }
         }
     }
@@ -462,7 +511,8 @@ final class ApprovalMonitor {
                 }
                 let items = snapshotAllItems()
                 handleTimeoutEscalation(items)
-                await MainActor.run { panel.update(items: items) }
+                // 不在电脑前：不弹刘海卡（待处理直接飞书，在手机确认）
+                await MainActor.run { panel.update(items: CodeerPrefs.awayFromDesktop ? [] : items) }
                 try await sleepSeconds(1)
             } catch is CancellationError {
                 return
@@ -598,17 +648,22 @@ final class ApprovalMonitor {
 
     private func refresh(targetId: String, target: ChatTarget) async throws {
         var items: [PendingItem] = []
+        var confirmPending = false
+        var optionsPending = false
+        var newItemIds: [String] = []   // 本轮新建的 confirm/options 卡 id（供「立即飞书」判定）
 
         // 确认（运行/跳过/拒绝）
         if let raw = try await target.client.evaluate(expression: CDPProbe.pendingSnapshot) as? String,
            let data = raw.data(using: .utf8),
            let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if o["pending"] as? Bool == true {
+            confirmPending = (o["pending"] as? Bool) == true
+            if confirmPending {
                 let text = o["text"] as? String ?? ""
                 let id = "confirm:\(targetId.prefix(8)):\(text.prefix(120))"
                 let existing = stateLock.withLock { pendings[targetId]?.first { $0.id == id } }
                 if existing == nil {
                     NSLog("[ApprovalMonitor] 检测到确认请求（窗口 %@）：%@", target.projectName, String(text.prefix(80)))
+                    newItemIds.append(id)
                 }
                 items.append(existing ?? PendingItem(
                     id: id,
@@ -627,7 +682,8 @@ final class ApprovalMonitor {
         if let raw = try await target.client.evaluate(expression: CDPProbe.optionsSnapshot) as? String,
            let data = raw.data(using: .utf8),
            let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if o["pending"] as? Bool == true {
+            optionsPending = (o["pending"] as? Bool) == true
+            if optionsPending {
                 // 分题建卡：探针返回 questions 数组（每题 {question, options, blockIndex}），
                 // 每题一个 PendingItem → 弹卡队列逐题显示/处理（点完一题再出下一题）
                 let questions = o["questions"] as? [[String: Any]] ?? []
@@ -643,6 +699,7 @@ final class ApprovalMonitor {
                     let existing = stateLock.withLock { pendings[targetId]?.first { $0.id == id } }
                     if existing == nil {
                         NSLog("[ApprovalMonitor] 检测到选项选择（窗口 \(target.projectName)）：\(String(question.prefix(60))) | 选项数=\(options.count)\(multi ? " 多选" : "") 内容：\(options.joined(separator: " §§ ").prefix(200))")
+                        newItemIds.append(id)
                     }
                     if var found = existing {
                         // 复用时同步多选标记：首检可能早于 badge 渲染（实测单题多选卡首检 multi=false）
@@ -670,34 +727,67 @@ final class ApprovalMonitor {
 
         // 后台对话等待检测：切走对话后确认框 DOM 被卸载，唯一信号是 tab 上的
         // agent-state-question 指示器 → 弹提示卡（切过去处理 / 忽略）
+        var bgNames: Set<String> = []
+        var activeName = ""
         if let raw = try await target.client.evaluate(expression: CDPProbe.backgroundQuestionSnapshot) as? String,
            let data = raw.data(using: .utf8),
-           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           o["pending"] as? Bool == true {
+           let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let tabs = o["tabs"] as? [[String: Any]] ?? []
-            for tab in tabs {
-                let name = tab["name"] as? String ?? ""
-                guard !name.isEmpty else { continue }
-                let key = "\(targetId.prefix(8))|\(name)"
-                let ignored = stateLock.withLock { ignoredBackgroundTabs.contains(key) }
-                guard !ignored else { continue }
-                let id = "background:\(targetId.prefix(8)):\(name.prefix(80))"
-                let existing = stateLock.withLock { pendings[targetId]?.first { $0.id == id } }
-                if existing == nil {
-                    NSLog("[ApprovalMonitor] 后台对话等待处理（窗口 %@）：%@", target.projectName, name)
+            bgNames = Set(tabs.compactMap { $0["name"] as? String })
+            activeName = (o["activeName"] as? String) ?? ""
+            if o["pending"] as? Bool == true {
+                for tab in tabs {
+                    let name = tab["name"] as? String ?? ""
+                    guard !name.isEmpty else { continue }
+                    let key = "\(targetId.prefix(8))|\(name)"
+                    let ignored = stateLock.withLock { ignoredBackgroundTabs.contains(key) }
+                    guard !ignored else { continue }
+                    let id = "background:\(targetId.prefix(8)):\(name.prefix(80))"
+                    let existing = stateLock.withLock { pendings[targetId]?.first { $0.id == id } }
+                    if existing == nil {
+                        NSLog("[ApprovalMonitor] 后台对话等待处理（窗口 %@）：%@", target.projectName, name)
+                    }
+                    items.append(existing ?? PendingItem(
+                        id: id,
+                        kind: "background",
+                        toolName: "arrow.triangle.branch",
+                        summary: "对话《\(name)》正在后台等待你的处理",
+                        projectPath: "",
+                        projectName: target.projectName,
+                        since: Date(),
+                        deadline: Date().addingTimeInterval(30 * 60),
+                        options: ["切过去处理", "忽略"],
+                        blockIndex: -1
+                    ))
                 }
-                items.append(existing ?? PendingItem(
-                    id: id,
-                    kind: "background",
-                    toolName: "arrow.triangle.branch",
-                    summary: "对话《\(name)》正在后台等待你的处理",
-                    projectPath: "",
-                    projectName: target.projectName,
-                    since: Date(),
-                    deadline: Date().addingTimeInterval(30 * 60),
-                    options: ["切过去处理", "忽略"],
-                    blockIndex: -1
-                ))
+            }
+        }
+
+        // 立即飞书关联：当前 active 会话是刚被自动切过来的（key 在 autoSwitchedWaiting），
+        // 则本轮新建的 confirm/options 卡立即发飞书（不等 5 分钟）
+        if !activeName.isEmpty {
+            let activeKey = "\(targetId.prefix(8))|\(activeName)"
+            if stateLock.withLock({ autoSwitchedWaiting.contains(activeKey) }), !newItemIds.isEmpty {
+                stateLock.withLock { instantFeishuItems.formUnion(newItemIds) }
+            }
+        }
+
+        // 清理 autoSwitchedWaiting：会话的 question 已消失（处理完）→ 移除，允许将来再次自动切
+        // 保守原则：只有「确定处理完」才移除；active 名没拿到但确有前台待处理时保留，避免误清
+        let tid8 = targetId.prefix(8)
+        let foregroundBusy = confirmPending || optionsPending
+        stateLock.withLock {
+            for key in autoSwitchedWaiting where key.hasPrefix("\(tid8)|") {
+                let name = String(key.dropFirst("\(tid8)|".count))
+                let done: Bool
+                if name == activeName {
+                    done = !foregroundBusy
+                } else if activeName.isEmpty && foregroundBusy {
+                    done = false
+                } else {
+                    done = !bgNames.contains(name)
+                }
+                if done { autoSwitchedWaiting.remove(key) }
             }
         }
 

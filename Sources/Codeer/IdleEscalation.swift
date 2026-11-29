@@ -19,6 +19,12 @@ enum EscalationPolicy {
         return v > 0 ? v : 10 * 60
     }
 
+    /// 后台对话提示卡自动「切过去处理」的等待时长（默认 30 秒；可用 defaults 改小做联调）
+    static var backgroundAutoSwitchAfter: TimeInterval {
+        let v = UserDefaults.standard.double(forKey: "codeer.escalate.backgroundAutoSwitchAfter")
+        return v > 0 ? v : 30
+    }
+
     /// 自动点「运行」的重试间隔与次数上限（代点可能因窗口失焦/DOM 变化失败）
     static let retryGap: TimeInterval = 60
     static let maxAttempts = 3

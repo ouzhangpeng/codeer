@@ -192,16 +192,43 @@ enum CDPProbe {
       const d = f && f.contentDocument;
       if (!d) return JSON.stringify({ pending: false });
       const isTab = el => Array.from(el.classList).some(c => c === 'session-tab' || c.startsWith('session-tab_'));
-      const tabs = [...d.querySelectorAll('[class*="agent-state-indicator"][class*="agent-state-question"]')]
-        .map(ind => ind.closest('[class*="session-tab"]'))
-        .filter(tab => tab && isTab(tab) && !tab.className.includes('active'));
-      const list = tabs.map(tab => {
+      const allTabs = [...d.querySelectorAll('[class*="session-tab"]')].filter(isTab);
+      // 4.12.x 把「等待」拆成 hasPendingDialog(确认框)/hasPendingQuestion(选项卡)，
+      // 选项卡在后台 tab 上不再渲染 agent-state-question 图标 → 只能沿 React fiber 链
+      // 读组件 memoizedProps.liveStatus 拿真实状态；读不到时回退到老的 CSS 类检测。
+      function liveStatusOf(tab) {
+        const fiberKey = Object.getOwnPropertyNames(tab).find(k => k.startsWith('__reactFiber$'));
+        if (!fiberKey) return null;
+        const queue = [tab[fiberKey]];
+        const seen = new Set();
+        for (let i = 0; i < 200 && queue.length; i++) {
+          const cur = queue.shift();
+          if (!cur || seen.has(cur)) continue;
+          seen.add(cur);
+          const ls = cur.memoizedProps && cur.memoizedProps.liveStatus;
+          if (ls) return ls;
+          if (cur.child) queue.push(cur.child);
+          if (cur.sibling) queue.push(cur.sibling);
+          if (cur.return) queue.push(cur.return);
+        }
+        return null;
+      }
+      const list = [];
+      for (const tab of allTabs) {
+        if (tab.className.includes('active')) continue;
+        const ls = liveStatusOf(tab);
+        const waiting = ls ? (ls.hasPendingDialog || ls.hasPendingQuestion)
+                            : !!tab.querySelector('[class*="agent-state-question"]');
+        if (!waiting) continue;
         const name = (tab.querySelector('[class*="session-tab-name"]')?.textContent || '').trim();
+        if (!name) continue;
         tab.scrollIntoView({ block: 'nearest' });
         const r = tab.getBoundingClientRect();
-        return { name: name.slice(0, 80), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-      }).filter(t => t.name);
-      return JSON.stringify({ pending: list.length > 0, tabs: list });
+        list.push({ name: name.slice(0, 80), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+      }
+      const activeTab = allTabs.find(t => t.className.includes('active'));
+      const activeName = activeTab ? ((activeTab.querySelector('[class*="session-tab-name"]')?.textContent || '').trim()) : '';
+      return JSON.stringify({ pending: list.length > 0, tabs: list, activeName: activeName.slice(0, 80) });
     })()
     """#
 

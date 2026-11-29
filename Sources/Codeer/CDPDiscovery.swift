@@ -441,7 +441,8 @@ enum CDPProbe {
           }
           questions.push({
             question, options, blockIndex: -1,
-            multi: !!(root && root.querySelector('[class*="multiBadge"]')),
+            // 5.0.0：多选标志从 multiBadge 改为 checkbox/multiSelect（兼容旧版）
+            multi: !!(root && (root.querySelector('[class*="multiBadge"]') || root.querySelector('[class*="checkbox"]') || root.querySelector('[class*="multiSelect"]'))),
             selected: selectedOf(d),
           });
         }

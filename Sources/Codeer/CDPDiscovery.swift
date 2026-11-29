@@ -169,74 +169,73 @@ enum CDPProbe {
     })()
     """
 
-    /// 聚焦问题卡的自定义输入框（input[class*=customInput]，placeholder「输入自定义回答…」）
+    /// 聚焦输入框（CodeBuddy 5.0.0：input.customInput → contenteditable div.input-module_editable；
+    /// 选项卡的「自定义输入」也走这里）
     static let focusCustomInput = """
     (() => {
       const f = document.querySelector('iframe');
       const d = f && f.contentDocument;
-      const el = d && d.querySelector('input[class*="customInput"]');
+      if (!d) return 'not-found';
+      const el = d.querySelector('[class*="input-module_editable"], [contenteditable="true"], input[class*="customInput"]');
       if (!el) return 'not-found';
       el.scrollIntoView({ block: 'center' });
-      el.focus({ preventScroll: true });
-      el.click();
+      try { el.focus({ preventScroll: true }); } catch (e) {}
+      if (el.click) el.click();
       return 'ok';
     })()
     """
 
     /// 代点兜底：事件序列无效时的 element.click()
-    /// 后台对话等待检测：session-tab 上的 agent-state-question 指示器（非 active tab）
-    /// 2026-10-14 实锤：切走对话后确认框 DOM 被卸载，唯一信号是 tab 上的状态指示器
+    /// 后台对话等待检测（CodeBuddy 5.0.0：tab 类名 session-tab → cb-tab-strip__tab）
+    /// 5.0.0 用 ConversationActivityState 枚举表示状态：running / waiting_user_input /
+    /// waiting_background / waiting_background_agents / ...；沿 React fiber 链读 tab.agentState，
+    /// 只要含 "waiting" 就视为「该对话在等用户处理」（兼容前台等待 + 后台等待）
     static let backgroundQuestionSnapshot = #"""
     (() => {
       const f = document.querySelector('iframe');
       const d = f && f.contentDocument;
       if (!d) return JSON.stringify({ pending: false });
-      const isTab = el => Array.from(el.classList).some(c => c === 'session-tab' || c.startsWith('session-tab_'));
-      const allTabs = [...d.querySelectorAll('[class*="session-tab"]')].filter(isTab);
-      // 4.12.x 把「等待」拆成 hasPendingDialog(确认框)/hasPendingQuestion(选项卡)，
-      // 选项卡在后台 tab 上不再渲染 agent-state-question 图标 → 只能沿 React fiber 链
-      // 读组件 memoizedProps.liveStatus 拿真实状态；读不到时回退到老的 CSS 类检测。
-      function liveStatusOf(tab) {
+      const isTab = el => Array.from(el.classList).some(c => c === 'cb-tab-strip__tab' || c.startsWith('cb-tab-strip__tab--'));
+      const allTabs = [...d.querySelectorAll('[class*="cb-tab-strip__tab"]')].filter(isTab);
+      const isActive = t => t.className.includes('cb-tab-strip__tab--active');
+      function agentStateOf(tab) {
         const fiberKey = Object.getOwnPropertyNames(tab).find(k => k.startsWith('__reactFiber$'));
         if (!fiberKey) return null;
         const queue = [tab[fiberKey]];
         const seen = new Set();
-        for (let i = 0; i < 200 && queue.length; i++) {
+        for (let i = 0; i < 300 && queue.length; i++) {
           const cur = queue.shift();
           if (!cur || seen.has(cur)) continue;
           seen.add(cur);
-          const ls = cur.memoizedProps && cur.memoizedProps.liveStatus;
-          if (ls) return ls;
+          const mp = cur.memoizedProps;
+          if (mp && mp.tab && typeof mp.tab.agentState === 'string') return mp.tab.agentState;
+          if (mp && typeof mp.agentState === 'string') return mp.agentState;
           if (cur.child) queue.push(cur.child);
           if (cur.sibling) queue.push(cur.sibling);
           if (cur.return) queue.push(cur.return);
         }
         return null;
       }
+      const isWaiting = s => typeof s === 'string' && s.toLowerCase().indexOf('waiting') >= 0;
       const list = [];
       for (const tab of allTabs) {
-        if (tab.className.includes('active')) continue;
-        const ls = liveStatusOf(tab);
-        const waiting = ls ? (ls.hasPendingDialog || ls.hasPendingQuestion)
-                            : !!tab.querySelector('[class*="agent-state-question"]');
-        if (!waiting) continue;
-        const name = (tab.querySelector('[class*="session-tab-name"]')?.textContent || '').trim();
+        if (isActive(tab)) continue;
+        if (!isWaiting(agentStateOf(tab))) continue;
+        const name = (tab.querySelector('[class*="cb-tab-strip__name"]')?.textContent || '').trim();
         if (!name) continue;
         tab.scrollIntoView({ block: 'nearest' });
         const r = tab.getBoundingClientRect();
         list.push({ name: name.slice(0, 80), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
       }
-      const activeTab = allTabs.find(t => t.className.includes('active'));
-      const activeName = activeTab ? ((activeTab.querySelector('[class*="session-tab-name"]')?.textContent || '').trim()) : '';
+      const activeTab = allTabs.find(isActive);
+      const activeName = activeTab ? ((activeTab.querySelector('[class*="cb-tab-strip__name"]')?.textContent || '').trim()) : '';
       return JSON.stringify({ pending: list.length > 0, tabs: list, activeName: activeName.slice(0, 80) });
     })()
     """#
 
-    /// 按对话名定位 session-tab（坐标为内层 iframe 视口）
-    /// 2026-11-09 实锤：`[class*="session-tab"]` 会先命中容器 `.session-tabs`（整条 tab 条），
-    /// 老写法取第一个匹配 → 点容器中心（187,16）毫无反应；且检测侧把名字截断过，
-    /// 精确比对长名字永远失败。所以：① 只认真 tab（class 词元是 session-tab 或 session-tab_*）
-    /// ② 名字先精确、再互相前缀匹配
+    /// 按对话名定位 tab（CodeBuddy 5.0.0：session-tab → cb-tab-strip__tab，坐标为内层 iframe 视口）
+    /// 只认真 tab（class 词元 cb-tab-strip__tab / cb-tab-strip__tab--*），避免命中容器；
+    /// 名字先精确、再互相前缀匹配
     static func sessionTabRect(name: String) -> String {
         #"""
         (() => {
@@ -244,10 +243,10 @@ enum CDPProbe {
           const d = f && f.contentDocument;
           if (!d) return JSON.stringify({ err: 'no-doc' });
           const want = "\#(name)";
-          const isTab = el => Array.from(el.classList).some(c => c === 'session-tab' || c.startsWith('session-tab_'));
-          const tabs = [...d.querySelectorAll('[class*="session-tab"]')].filter(isTab);
+          const isTab = el => Array.from(el.classList).some(c => c === 'cb-tab-strip__tab' || c.startsWith('cb-tab-strip__tab--'));
+          const tabs = [...d.querySelectorAll('[class*="cb-tab-strip__tab"]')].filter(isTab);
           const nameOf = t => {
-            const n = t.querySelector('[class*="session-tab-name"]');
+            const n = t.querySelector('[class*="cb-tab-strip__name"]');
             return n ? (n.textContent || '').trim() : '';
           };
           let tab = tabs.find(t => nameOf(t) === want);

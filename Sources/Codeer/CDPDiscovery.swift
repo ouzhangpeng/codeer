@@ -271,7 +271,10 @@ enum CDPProbe {
           const f = document.querySelector('iframe');
           const d = f && f.contentDocument;
           if (!d) return JSON.stringify({ err: 'no-doc' });
-          const btn = d.querySelector('[class*="continueBtn"]');
+          // 5.0.0：提交按钮是 footerActions 里的 primaryBtn（aria-label=提交），不再是 continueBtn
+          let btn = d.querySelector('[class*="continueBtn"]');
+          if (!btn) btn = d.querySelector('[class*="primaryBtn"][aria-label="提交"]');
+          if (!btn) btn = d.querySelector('[class*="footerActions"] [class*="primaryBtn"]');
           if (!btn) return JSON.stringify({ err: 'no-btn' });
           btn.scrollIntoView({ block: 'center' });
           const r = btn.getBoundingClientRect();

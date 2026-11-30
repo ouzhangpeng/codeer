@@ -735,7 +735,9 @@ final class ApprovalMonitor {
             let tabs = o["tabs"] as? [[String: Any]] ?? []
             bgNames = Set(tabs.compactMap { $0["name"] as? String })
             activeName = (o["activeName"] as? String) ?? ""
-            if o["pending"] as? Bool == true {
+            // 同一窗口已有前台待处理（确认框/选项卡）时，不弹后台卡——否则用户先选项、
+            // 再点「切过去处理」会切走导致前台选项没提交成功
+            if (o["pending"] as? Bool) == true && !(confirmPending || optionsPending) {
                 for tab in tabs {
                     let name = tab["name"] as? String ?? ""
                     guard !name.isEmpty else { continue }

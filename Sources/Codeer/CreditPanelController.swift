@@ -86,6 +86,8 @@ final class CreditPanelModel: ObservableObject {
     @Published var expiring: [ExpiringItem] = []
     /// 未来 7 天（含今天）会过期的积分总数
     @Published var expiring7Days: Double = 0
+    /// 24 小时内会过期的积分总数
+    @Published var expiring24h: Double = 0
     @Published var totalCredits: Double = 0
     @Published var usageDays: [UsageDay] = []
     @Published var usageModels: [(model: String, credit: Double)] = []
@@ -117,11 +119,14 @@ final class CreditPanelModel: ObservableObject {
                 var expiring: [ExpiringItem] = []
                 var total = 0.0
                 var expiring7 = 0.0
+                var expiring24h = 0.0
                 let threshold = Date().addingTimeInterval(30 * 24 * 3600)
                 // 未来 7 天（含今天）按自然日：从今天 00:00 起 7 个自然日，即 [今天00:00, 第7天24:00)
                 let startOfToday = Calendar.current.startOfDay(for: Date())
                 let threshold7 = Calendar.current.date(byAdding: .day, value: 7, to: startOfToday)
                     ?? Date().addingTimeInterval(7 * 24 * 3600)
+                // 24 小时内：从当前时刻起 24 小时（滚动窗口）
+                let threshold24h = Date().addingTimeInterval(24 * 3600)
                 for acc in accounts {
                     rows.append(Row(
                         id: acc.uid, displayName: acc.displayName,
@@ -133,6 +138,7 @@ final class CreditPanelModel: ObservableObject {
                     total += acc.credits
                     for seg in acc.segments {
                         guard let date = seg.expiresAt, seg.remaining > 0 else { continue }
+                        if date <= threshold24h { expiring24h += seg.remaining }
                         if date < threshold7 { expiring7 += seg.remaining }
                         if date <= threshold {
                             expiring.append(ExpiringItem(
@@ -148,6 +154,7 @@ final class CreditPanelModel: ObservableObject {
                 // 只展示最近过期的 3 条
                 self.expiring = Array(expiring.prefix(3))
                 self.expiring7Days = (expiring7 * 100).rounded() / 100
+                self.expiring24h = (expiring24h * 100).rounded() / 100
                 self.totalCredits = (total * 100).rounded() / 100
                 // 用量：缓存各账号聚合并按所选口径重算
                 self.usageByUID = usage
@@ -348,6 +355,16 @@ struct CreditPanelView: View {
                     Text("\(model.totalCredits, specifier: "%.2f")")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(Self.accent)
+                }
+                .padding(.horizontal, 4)
+                HStack {
+                    Text("24 小时内过期")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Self.textSub)
+                    Spacer()
+                    Text("\(model.expiring24h, specifier: "%.0f") 分")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(model.expiring24h > 0 ? Self.warn : Self.textMuted)
                 }
                 .padding(.horizontal, 4)
                 HStack {

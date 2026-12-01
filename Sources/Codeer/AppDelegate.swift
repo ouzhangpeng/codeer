@@ -11,7 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // M2 会话同步状态
     private var sessionSelection = Set<String>()
     private var cachedSessionEntries: [SessionSync.SessionEntry] = []
-    private var cachedSessionRawValues: [String: [String: Any]] = [:]
     private var sessionListLoading = false
     private var sessionListLoaded = false
     private var syncInFlight = false
@@ -75,6 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         monitor?.stop()
+        // 关机/退出时主动断开 9244 inspector，否则 CodeBuddy 主进程因 inspector 前端
+        // 未断开而退不掉（uv_cond_wait），会拖住整台机器关机
+        NativeAuth.shared.invalidate()
+        SessionSync.shared.invalidate()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
     }
 
@@ -292,32 +295,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sessionListLoading = true
         Task {
             do {
-                let (entries, raw) = try await SessionSync.shared.listSessions()
-                let current = try await NativeAuth.shared.readSession()
+                // 只读查询用完即断，不长期占用 9244 inspector 连接
+                defer { SessionSync.shared.invalidate() }
+                // 先确认登录态：读不到会话 ≠ 未登录，这两种情况必须分开报
+                guard let current = try await NativeAuth.shared.readSession() else {
+                    sessionSyncModel.loadState = .signedOut
+                    sessionSyncModel.currentUid = nil
+                    sessionSyncModel.currentNickname = nil
+                    sessionSyncModel.entries = []
+                    sessionSyncModel.targets = []
+                    sessionSyncModel.statusText = "CodeBuddy 未登录，先回 IDE 登录后再试"
+                    sessionListLoading = false
+                    await MainActor.run {
+                        if let item = statusItem, let menu = item.menu { rebuild(menu: menu) }
+                    }
+                    return
+                }
+                let entries = try await SessionSync.shared.listSessions(for: current.uid)
                 cachedSessionEntries = entries
-                cachedSessionRawValues = raw
-                cachedCurrentUid = current?.uid
+                cachedCurrentUid = current.uid
                 // 清掉已不存在的勾选
-                let ids = Set(entries.map { $0.storageId })
+                let ids = Set(entries.map { $0.conversationId })
                 sessionSelection.formIntersection(ids)
                 sessionListLoaded = true
                 // 同步到浮窗 model（如果已打开或缓存过 model）
                 // 只列「当前账号」的会话：同步是「当前账号 → 另一个账号」，
                 // 把别的账号的会话列出来既会选错，也会在目标账号里造出同账号副本
-                let ownEntries = entries.filter { $0.userId == current?.uid }
+                let ownEntries = entries.filter { $0.userId == current.uid }
                 let panelEntries = ownEntries.map { e in
                     SessionSyncPanelModel.Entry(
-                        id: e.storageId,
+                        id: e.conversationId,
                         title: e.title,
                         updatedAt: e.updatedAt,
                         userId: e.userId,
                         isBusy: e.isBusy
                     )
                 }
-                let targetList = AccountStore.shared.list().filter { $0.uid != current?.uid }
+                let targetList = AccountStore.shared.list().filter { $0.uid != current.uid }
                 sessionSyncModel.entries = panelEntries
-                sessionSyncModel.currentUid = current?.uid
-                sessionSyncModel.currentNickname = current?.nickname
+                sessionSyncModel.loadState = .ready
+                sessionSyncModel.currentUid = current.uid
+                sessionSyncModel.currentNickname = current.nickname
                 sessionSyncModel.targets = targetList
                 // 自动选中第一个目标（仅在当前选中失效时）
                 if sessionSyncModel.selectedTargetUid == nil
@@ -329,6 +347,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSLog("[M2] 会话列表读取失败：%@", String(describing: error))
                 NativeAuth.shared.invalidate()
                 SessionSync.shared.invalidate()
+                let reason = error.localizedDescription
+                sessionSyncModel.loadState = .failed(reason)
+                sessionSyncModel.entries = []
+                sessionSyncModel.statusText = reason
             }
             sessionListLoading = false
             await MainActor.run {
@@ -413,43 +435,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             var message: String
             do {
-                // 同步前重读一次会话池：面板列表可能是切账号之前加载的，
-                // 用旧快照当乐观锁 before 必然报「会话已变化，请刷新后重试」
-                let (freshEntries, freshRaw) = try await SessionSync.shared.listSessions()
-                let byId = Dictionary(freshEntries.map { ($0.storageId, $0) }, uniquingKeysWith: { a, _ in a })
+                // 同步结束（无论成败）即断 9244，不长期占用 inspector 连接
+                defer { SessionSync.shared.invalidate() }
+                // 同步前重读一次会话池：面板列表可能是切账号之前加载的
+                let liveUid = (try? await NativeAuth.shared.readSession())?.uid
+                guard let sourceUid = liveUid ?? cachedCurrentUid else {
+                    throw NativeAuthError.notConnected
+                }
+                let freshEntries = try await SessionSync.shared.listSessions(for: sourceUid)
+                let byId = Dictionary(freshEntries.map { ($0.conversationId, $0) }, uniquingKeysWith: { a, _ in a })
                 let selected = storageIds.compactMap { byId[$0] }.filter { !$0.isBusy }
                 guard !selected.isEmpty else {
                     syncInFlight = false
                     await MainActor.run { completion("没有可同步的会话（列表已过期，请刷新后重试）") }
                     return
                 }
-                // 同步前备份会话库
-                let dbPath = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Library/Application Support/CodeBuddy CN/codebuddy-sessions.vscdb")
+                // 同步前备份会话库（catalog：~/.codebuddy/codebuddy.db + WAL）
+                let dbBase = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(".codebuddy/codebuddy.db")
                 let backupDir = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Library/Application Support/Codeer/backups", isDirectory: true)
                 try? FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
                 let stamp = Int(Date().timeIntervalSince1970)
-                _ = try? FileManager.default.copyItem(at: dbPath, to: backupDir.appendingPathComponent("codebuddy-sessions-\(stamp).vscdb"))
-
-                let plan = try await SessionSync.shared.copySessions(
-                    rawValues: freshRaw,
-                    entries: selected,
-                    to: target.uid
-                )
-                // 会话文件树复制（history/messages 等内容，按账号目录树）
-                // 源账号现读一次，切账号后缓存可能还是上一个账号
-                let liveUid = (try? await NativeAuth.shared.readSession())?.uid
-                if let sourceUid = liveUid ?? cachedCurrentUid {
-                    try SessionSync.shared.copySessionFiles(
-                        sourceUid: sourceUid,
-                        targetUid: target.uid,
-                        plan: plan
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = URL(fileURLWithPath: dbBase.path + suffix)
+                    guard FileManager.default.fileExists(atPath: src.path) else { continue }
+                    try? FileManager.default.copyItem(
+                        at: src,
+                        to: backupDir.appendingPathComponent("codebuddy-\(stamp).db\(suffix)")
                     )
                 }
-                message = plan.updated.isEmpty
+
+                let plan = try await SessionSync.shared.copySessions(entries: selected, to: target.uid)
+                // 会话内容文件：5.0 新布局（jsonl）与 4.x 旧账号目录树分别处理
+                try SessionSync.shared.copySessionFiles(plan: plan, sourceUid: sourceUid, targetUid: target.uid)
+                message = plan.updatedCount == 0
                     ? "已写入 \(plan.pairs.count) 条到 \(target.nickname)"
-                    : "已写入 \(plan.pairs.count) 条到 \(target.nickname)（合并 \(plan.updated.count) 条）"
+                    : "已写入 \(plan.pairs.count) 条到 \(target.nickname)（合并 \(plan.updatedCount) 条）"
                 sessionSelection.removeAll()
                 sessionListLoaded = false
                 // 重新加载并刷新面板

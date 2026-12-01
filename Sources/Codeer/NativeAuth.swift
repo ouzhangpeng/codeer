@@ -117,6 +117,9 @@ final class NativeAuth {
 
     /// 读取当前登录会话（未登录返回 nil）
     func readSession() async throws -> AuthSession? {
+        // 关键：只读查询用完立即断开 9244 inspector。Node inspector 有前端连着时，
+        // CodeBuddy 主进程退出会 uv_cond_wait 等前端断开 → 关机时退不掉（拖住关机）。
+        defer { invalidate() }
         try await ensureConnected()
         guard let client, let objectId = currentObjectId() else { throw NativeAuthError.notConnected }
         let value = try await callOnService(

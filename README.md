@@ -31,9 +31,11 @@ CodeBuddy IDE 的 macOS 菜单栏伴生工具：**等待确认时刘海弹卡 + 
 ### 会话同步（M2）
 
 - 把 A 账号的历史会话复制到 B 账号（独立浮窗，多选）
-- 血缘去重：同一会话重复同步走更新而非新增副本；副本带 `originalId` 标记来源
-- 重复同步是**合并**：两边消息按 message id 取并集、按 `createdAt` 排序写回，谁都不覆盖谁；项目列表的 `lastMessageAt` 同步前推
-- 存量清理命令：`Codeer --sync-audit`（只诊断）/ `--merge`（合并落后与交叉的分支）/ `--dedupe`（清掉同账号同一血缘的多余副本，目录移到 `Codeer/trash`）
+- 血缘去重：同一会话重复同步走更新而非新增副本；血缘由 Codeer 本地账本维护（`~/Library/Application Support/Codeer/lineage.json`）
+- 重复同步是**合并**：两边消息按 message id 取并集、按时间排序写回，谁都不覆盖谁
+- 会话数据（CodeBuddy 5.0）：新会话元数据经 SessionBusV2 写入 catalog（`~/.codebuddy/codebuddy.db`），内容复制 `~/.codebuddy/projects/<项目>/<会话>.jsonl` 及 tool-results / file-history / workspace 备份；升级前的旧会话仍按 `CodeBuddyExtension/Data/<uid>` 旧目录树复制，打开时由 IDE 自动转换
+- 空壳会话（打开面板没发消息、jsonl 为 0 字节）不进同步列表
+- 排查命令：`Codeer --sync-list`（列出当前账号会话）/ `Codeer --sync-audit`（只诊断血缘）/ `--merge`（合并落后与交叉的分支）/ `--dedupe`（清掉指向已丢失文件的账本记录，目录移到 `Codeer/trash`）
 
 ### 积分看板（M3）
 

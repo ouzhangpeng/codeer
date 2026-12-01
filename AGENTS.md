@@ -15,6 +15,7 @@
 | 多选/多题提交 | 提交按钮 + 「完成」按钮 | `CDPDiscovery.continueBtnRect` / `continueBtnState` |
 | 自定义输入聚焦 | 输入框类名 | `CDPDiscovery.focusCustomInput` |
 | 账号切换 | 9244 Node inspector 闭包链找认证服务 | `NativeAuth.swift` |
+| 会话同步（列表/复制/删除） | SessionBusV2 IPC `codebuddy:sessionBus:v2:*` + catalog（SQLite） | `SessionSync.swift` |
 | 账号菜单残留补丁 | genie 扩展 `index.js` 里的 `removed:[]` | `tools/genie-account-patch.js` |
 | 积分看板 | 纯 HTTP API，不碰 DOM | `CreditService.swift`（不受更新影响） |
 
@@ -78,6 +79,20 @@
 ### 坑 10：`codeer --rebuild` 会因 Swift PM 沙箱报 `sandbox_apply: Operation not permitted`
 - 在受沙箱限制的 shell 里，Swift PM 编译 manifest 用的 `sandbox-exec` 被拒。
 - 修：手动 `xcrun -sdk macosx26.5 swift build --disable-sandbox`，再 `codeer --stop && codeer`。
+
+### 坑 11：会话同步 `codebuddy:getSession` 通道被删（5.0 换成 SessionBusV2）
+- 旧：`ipcMain._invokeHandlers.get('codebuddy:getSession')` + 内存 `_sessions` Map，值写 ItemTable。
+- 新：通道只剩 `codebuddy:sessionBus:v2:*`（list/upsert/delete/registerDiscovered…），元数据在 `~/.codebuddy/codebuddy.db` 的 `conversations` 表，内容是 `~/.codebuddy/projects/<项目>/<会话>.jsonl`（不再是 `CodeBuddyExtension/Data/<uid>/.../history`）。
+- 服务对象拿法：handler → `[[Scopes]]` 闭包 → `t`（listener）→ Module 作用域 → 枚举 `class` 成员，检查原型上有 `getV2ReconcileData`/`enqueueV2Write`/`catalog` → `Runtime.queryObjects` 取实例。不要靠类名（minify 后叫 `Kme`）。
+- 读写一律走实例方法：`catalog().getSnapshot(uid)` 读；`upsertFromMain({operation:'create'|'touch'|'rename'})` / `deleteFromMain` 写。别再碰 `_sessions`/`_newSessions`（已不存在）。
+- **旧会话没被迁进 jsonl**：`runtime_provider='codebuddy-ide-4'` 的会话（升级前建的）内容仍在 `CodeBuddyExtension/Data/<uid>/.../{history,plan-task,check-point,file-tree}`，打开时才由 worker 转成 jsonl。同步这类会话必须按旧目录树复制（`copyLegacySessionFiles`），新副本行仍写 provider `codebuddy-ide-4` + `runtimeSessionId=副本id`。
+- **Module 作用域有 8000+ 绑定，`Runtime.getProperties` 响应超过 URLSessionWebSocketTask 默认 1MB，会直接断链（表现为 CDPError wsClosed）**。`CDPClient` 已把 `maximumMessageSize` 调到 64MB。
+- 验证：`Codeer --sync-list`（条数应与 `select count(*) from conversations where user_id=...` 一致）。
+
+### 坑 12：macOS 27 起 SwiftUI 面板不能背景拖动
+- 现象：borderless `NSPanel` + `NSHostingView`，`isMovableByWindowBackground = true` + 子类 `mouseDownCanMoveWindow = true` 都拖不动；同样窗口换成纯 NSView 内容就能拖。
+- 原因：macOS 27 AppKit 不再为 `NSHostingView` 内容发起背景拖动（Apple 论坛 + Snapzy PR 均已确认；文档里的 `mouseDownCanMoveWindow` 契约对 SwiftUI 失效）。
+- 修：`DraggablePanel`（`SessionSyncPanelController.swift`）在窗口层手动接管——按下不拦截（按钮/列表照常），移动 ≥4pt 后 `setFrameOrigin` 跟手，拖拽期间不转发事件、抬起吞掉避免误点；命中视图必须是内容视图本身才算背景，List/滚动/下拉框保持原交互；检测到系统原生已开始移动（老系统）立刻交还。
 
 ## 四、适配方法论（快速定位 + 验证）
 

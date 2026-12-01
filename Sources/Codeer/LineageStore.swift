@@ -83,4 +83,9 @@ final class LineageStore {
     func records(targetUid: String) -> [Record] {
         lock.withLock { records.values.filter { $0.targetUid == targetUid } }
     }
+
+    /// 全部血缘记录（审计/收敛用）
+    func allRecords() -> [Record] {
+        lock.withLock { Array(records.values) }
+    }
 }

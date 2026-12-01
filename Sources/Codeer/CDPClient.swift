@@ -34,6 +34,9 @@ final class CDPClient: NSObject, URLSessionWebSocketDelegate {
         configuration.timeoutIntervalForResource = .infinity
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         task = session?.webSocketTask(with: wsURL)
+        // 主进程 Module 作用域有几千个绑定，Runtime.getProperties 响应可达数 MB；
+        // URLSessionWebSocketTask 默认 1MB 上限会直接断链（wsClosed）
+        task?.maximumMessageSize = 64 * 1024 * 1024
         task?.resume()
         receiveLoop()
         _ = try await send(method: "Runtime.enable")

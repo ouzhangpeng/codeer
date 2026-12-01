@@ -246,6 +246,29 @@ if CommandLine.arguments.contains("--whoami") {
     dispatchMain()
 }
 
+/// 会话列表自检：`Codeer --sync-list`
+if CommandLine.arguments.contains("--sync-list") {
+    Task {
+        do {
+            guard let session = try await NativeAuth.shared.readSession() else {
+                print("（未登录，无可列会话）")
+                exit(0)
+            }
+            let entries = try await SessionSync.shared.listSessions(for: session.uid)
+            print("账号 \(session.uid)  \(session.nickname)：\(entries.count) 条会话")
+            for entry in entries.prefix(10) {
+                print("  \(entry.conversationId.prefix(8))  \(entry.status)  \(entry.title)")
+            }
+            SessionSync.shared.invalidate()
+            exit(0)
+        } catch {
+            print("FAIL \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+    dispatchMain()
+}
+
 /// 血缘审计 / 存量合并清理：`Codeer --sync-audit [--merge] [--dedupe]`
 if CommandLine.arguments.contains("--sync-audit") {
     let merge = CommandLine.arguments.contains("--merge")

@@ -835,12 +835,6 @@ final class SessionSync {
                let id = obj["id"] as? String, !id.isEmpty { return id }
             return line
         }
-        func timestamp(_ line: String) -> Double {
-            if let data = line.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let t = obj["timestamp"] as? Double { return t }
-            return 0
-        }
 
         let sourceLines = lines(source).map { $0.replacingOccurrences(of: rebindOld, with: rebindNew) }
         let targetLines = lines(target)
@@ -859,16 +853,16 @@ final class SessionSync {
             merged.append(line)
             added += 1
         }
-        let ordered = merged.enumerated().sorted { a, b in
-            let ta = timestamp(a.element), tb = timestamp(b.element)
-            if ta == tb { return a.offset < b.offset }
-            return ta < tb
-        }.map(\.element)
+        // 不能按 timestamp 全局重排：jsonl 是追加式日志，IDE 回放按写入顺序
+        // 配对 function_call / function_call_result（同一时刻的调用与结果
+        // timestamp 可能相等甚至倒挂）。重排会把 result 排到 call 前面，
+        // 回放时整条会话解析不出消息，表现为“对话内容为空”。
+        let ordered = merged
 
         try FileManager.default.createDirectory(
             at: target.deletingLastPathComponent(), withIntermediateDirectories: true
         )
-        try Data(ordered.joined(separator: "\n").utf8).write(to: target, options: .atomic)
+        try Data((ordered.joined(separator: "\n") + "\n").utf8).write(to: target, options: .atomic)
 
         var stats = MergeStats()
         stats.source = sourceLines.count

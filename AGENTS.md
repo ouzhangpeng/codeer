@@ -94,6 +94,14 @@
 - 原因：macOS 27 AppKit 不再为 `NSHostingView` 内容发起背景拖动（Apple 论坛 + Snapzy PR 均已确认；文档里的 `mouseDownCanMoveWindow` 契约对 SwiftUI 失效）。
 - 修：`DraggablePanel`（`SessionSyncPanelController.swift`）在窗口层手动接管——按下不拦截（按钮/列表照常），移动 ≥4pt 后 `setFrameOrigin` 跟手，拖拽期间不转发事件、抬起吞掉避免误点；命中视图必须是内容视图本身才算背景，List/滚动/下拉框保持原交互；检测到系统原生已开始移动（老系统）立刻交还。
 
+### 坑 13：合并 jsonl 不能按 timestamp 重排（回同步后会话打开是空的）
+- 现象：A→B 同步 → B 续聊 → 再 B→A 回同步，A 打开那条会话「对话内容是空的」；B 打开正常，两份文件行数一致（4677）、父链缺失 0 处、内容等价。
+- 原因：jsonl 是追加式日志，IDE 回放按**写入顺序**配对 `function_call` / `function_call_result`。同一轮里 call 的 timestamp 可能比 result 还晚（实测 11 处，最多倒挂约 78ms），按 timestamp 全局排序会把 result 排到 call 前面，整条会话解析不出消息，前端判定「历史为空」。
+- 判据（扩展日志，`~/Library/Application Support/CodeBuddy CN/logs/<会话>/window*/exthost/Tencent-Cloud.coding-copilot/腾讯云代码助手.log`）：坏的一侧出现 `webview restore skipped: empty shadow bucket` + `no history to restore`、`[SkeletonGate] ... isEmpty=undefined`；正常的一侧是 `SkeletonGate ... origin=snapshot isEmpty=false`。搜 `SkeletonGate` / `no history to restore` / `turns=` 最快。
+- 修：`SessionSync.mergeJSONL` 保留目标文件**原有行序**，源里多出来的消息按源顺序追加，末尾补 `\n`；不要排序。
+- 修复已坏的数据：把源文件逐行把会话 id 替换成目标的 id 原样写回（行序完全照抄源文件），重启 CodeBuddy 后正常（主进程/扩展有会话缓存，不重启不生效）。
+- 排查心法：先比「行数 + 消息 id 集合 + 父链」，确认内容没丢，再看**行序**；内容一致但显示为空，多半是顺序/身份（catalog、runtime 绑定）问题，不是数据丢了。
+
 ## 四、适配方法论（快速定位 + 验证）
 
 ### 4.1 先抓真实 DOM，别猜类名

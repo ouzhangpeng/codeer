@@ -3,14 +3,17 @@ import SwiftUI
 
 // MARK: - 面板控制器（会话同步同款：独立 NSPanel、失焦不关、浅色圆角、⌘W）
 
-final class CreditPanelController: NSObject {
+final class CreditPanelController: NSObject, NSWindowDelegate {
+    private static let frameKey = "codeer.creditPanel.frame"
+
     private let panel: NSPanel
     private let model: CreditPanelModel
+    private var placed = false
 
     init(model: CreditPanelModel) {
         self.model = model
         let initialSize = NSSize(width: 560, height: 520)
-        self.panel = NSPanel(
+        self.panel = DraggablePanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .resizable, .nonactivatingPanel, .hudWindow],
             backing: .buffered,
@@ -22,12 +25,13 @@ final class CreditPanelController: NSObject {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.minSize = NSSize(width: 480, height: 400)
-        let host = NSHostingView(rootView: CreditPanelView(model: model))
+        panel.delegate = self
+        let host = DraggableHostingView(rootView: CreditPanelView(model: model))
         host.wantsLayer = true
         host.layer?.cornerRadius = 10
         host.layer?.masksToBounds = true
@@ -36,20 +40,36 @@ final class CreditPanelController: NSObject {
         model.onClose = { [weak self] in self?.panel.orderOut(nil) }
     }
 
+    /// 首次显示居中偏上；之后沿用用户拖动/缩放后的位置
     func show() {
-        guard let screen = NSScreen.main else { return }
-        let size = panel.frame.size
-        let frame = NSRect(
-            x: screen.frame.midX - size.width / 2,
-            y: screen.visibleFrame.maxY - size.height - screen.visibleFrame.height / 4,
-            width: size.width,
-            height: size.height
-        )
-        panel.setFrame(frame, display: true)
-        panel.orderFrontRegardless()
+        let fallback = panel.frame.size
+        if !placed || !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(panel.frame) }) {
+            let frame = PanelPlacement.restore(key: Self.frameKey, fallbackSize: fallback, minSize: panel.minSize)
+            panel.setFrame(frame, display: true)
+            placed = true
+        }
+        if panel.isVisible {
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        }
         panel.makeKey()
         // 面板复用（关闭只是 orderOut），onAppear 只在首次触发 → 每次打开都主动刷新
         model.reload(force: true)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        PanelPlacement.save(panel.frame, key: Self.frameKey)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        PanelPlacement.save(panel.frame, key: Self.frameKey)
     }
 }
 

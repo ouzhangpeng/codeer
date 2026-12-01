@@ -1,17 +1,109 @@
 import AppKit
 import SwiftUI
 
+/// SwiftUI 内容默认不参与窗口拖动；空白背景可拖，控件 / 列表仍正常响应
+final class DraggableHostingView<Content: View>: NSHostingView<Content> {
+    override var mouseDownCanMoveWindow: Bool { true }
+}
+
+/// macOS 27 起 AppKit 不再为 SwiftUI（NSHostingView）内容发起背景拖动，
+/// `isMovableByWindowBackground` + `mouseDownCanMoveWindow` 都救不回来（纯 NSView 内容仍可拖）。
+/// 这里在窗口层手动接管：
+/// - 按下时不拦截，按钮 / 列表 / 弹窗照常收到事件
+/// - 移动超过 4pt 才由我们移动窗口（拖拽期间不转发事件，避免列表滚动 / 文字选择）
+/// - 拖完吞掉抬起事件，避免在按钮上结束拖动时误触发点击
+/// - 如果系统自己已经在移动窗口（老系统原生拖动），立刻交还控制权
+final class DraggablePanel: NSPanel {
+    private var candidate = false
+    private var dragging = false
+    private var startOrigin: NSPoint = .zero
+    private var startMouse: NSPoint = .zero
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            candidate = isMovableByWindowBackground && isBackgroundHit(event)
+            dragging = false
+            startOrigin = frame.origin
+            startMouse = NSEvent.mouseLocation
+            super.sendEvent(event)
+        case .leftMouseDragged:
+            guard candidate else { super.sendEvent(event); return }
+            let dx = NSEvent.mouseLocation.x - startMouse.x
+            let dy = NSEvent.mouseLocation.y - startMouse.y
+            if !dragging {
+                guard hypot(dx, dy) >= 4 else { super.sendEvent(event); return }
+                if frame.origin != startOrigin {   // 系统原生拖动已接管
+                    candidate = false
+                    super.sendEvent(event)
+                    return
+                }
+                dragging = true
+            }
+            setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+        case .leftMouseUp:
+            let wasDragging = dragging
+            candidate = false
+            dragging = false
+            if wasDragging { return }
+            super.sendEvent(event)
+        default:
+            super.sendEvent(event)
+        }
+    }
+
+    /// 只有「纯背景」算拖动目标：命中视图是内容视图本身，或者它自己声明可拖动。
+    /// List / 滚动视图 / 下拉框等真实控件返回 false，保持原有交互。
+    private func isBackgroundHit(_ event: NSEvent) -> Bool {
+        guard let content = contentView else { return false }
+        guard let hit = content.hitTest(event.locationInWindow) else { return false }
+        return hit === content || hit.mouseDownCanMoveWindow
+    }
+}
+
+/// 浮窗位置/大小记忆：首次居中偏上，之后沿用上次位置（屏幕变化导致看不见时兜底回中）
+enum PanelPlacement {
+    static func restore(key: String, fallbackSize: NSSize, minSize: NSSize, topFraction: CGFloat = 0.25) -> NSRect {
+        if let saved = UserDefaults.standard.string(forKey: key) {
+            var rect = NSRectFromString(saved)
+            if rect.width < minSize.width || rect.height < minSize.height {
+                rect.size = fallbackSize
+            }
+            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(rect) }) {
+                return rect
+            }
+        }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            return NSRect(origin: .zero, size: fallbackSize)
+        }
+        return NSRect(
+            x: screen.frame.midX - fallbackSize.width / 2,
+            y: screen.visibleFrame.maxY - fallbackSize.height - screen.visibleFrame.height * topFraction,
+            width: fallbackSize.width,
+            height: fallbackSize.height
+        )
+    }
+
+    static func save(_ frame: NSRect, key: String) {
+        UserDefaults.standard.set(NSStringFromRect(frame), forKey: key)
+    }
+}
+
 /// 会话同步浮窗（替代原 NSMenu 子菜单）
 /// - 独立 NSPanel：勾选 / 取消 / 同步操作期间不消失（解决 NSMenu 点选即收起的体验问题）
 /// - 失焦不关：用户切到 IDE 操作也保持面板开启；点底部"取消"或同步完成才关闭
+/// - 可拖动、位置记忆；不参与调度中心（transient），避免开 Mission Control 时卡在屏幕中央
 final class SessionSyncPanelController: NSObject, NSWindowDelegate {
+    private static let frameKey = "codeer.sessionSyncPanel.frame"
+
     private let panel: NSPanel
     private let model: SessionSyncPanelModel
+    private var placed = false
 
     init(model: SessionSyncPanelModel) {
         self.model = model
         let initialSize = NSSize(width: 520, height: 420)
-        self.panel = NSPanel(
+        self.panel = DraggablePanel(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.borderless, .resizable, .nonactivatingPanel, .hudWindow],
             backing: .buffered,
@@ -23,14 +115,14 @@ final class SessionSyncPanelController: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear                            // 透明，让 SwiftUI 自己画圆角背景
         panel.hasShadow = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.delegate = self
         panel.minSize = NSSize(width: 420, height: 320)
         // NSHostingView 启用 layer，圆角 + 裁剪，SwiftUI 内部 RoundedRectangle 背景被正确剪到圆角内
-        let host = NSHostingView(rootView: SessionSyncPanelView(model: model))
+        let host = DraggableHostingView(rootView: SessionSyncPanelView(model: model))
         host.wantsLayer = true
         host.layer?.cornerRadius = 10
         host.layer?.masksToBounds = true
@@ -41,19 +133,25 @@ final class SessionSyncPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// 在屏幕中上区域显示（屏幕中央横向、距顶部 1/4 处纵向）
+    /// 首次显示居中偏上；之后沿用用户拖动/缩放后的位置
     func show() {
-        guard let screen = NSScreen.main else { return }
-        let size = panel.frame.size
-        // 优先用面板自己记录的尺寸（用户可拖动），否则初始尺寸
-        let frame = NSRect(
-            x: screen.frame.midX - size.width / 2,
-            y: screen.visibleFrame.maxY - size.height - screen.visibleFrame.height / 4,
-            width: size.width,
-            height: size.height
-        )
-        panel.setFrame(frame, display: true)
-        panel.orderFrontRegardless()
+        let fallback = panel.frame.size
+        if !placed || !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(panel.frame) }) {
+            let frame = PanelPlacement.restore(key: Self.frameKey, fallbackSize: fallback, minSize: panel.minSize)
+            panel.setFrame(frame, display: true)
+            placed = true
+        }
+        if panel.isVisible {
+            panel.orderFrontRegardless()
+        } else {
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        }
         panel.makeKey()
     }
 
@@ -61,20 +159,37 @@ final class SessionSyncPanelController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         // 不关闭——保留用户勾选状态
     }
+
+    func windowDidMove(_ notification: Notification) {
+        PanelPlacement.save(panel.frame, key: Self.frameKey)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        PanelPlacement.save(panel.frame, key: Self.frameKey)
+    }
 }
 
 /// 面板数据模型（ObservableObject，让 SwiftUI 视图随状态变化更新）
 final class SessionSyncPanelModel: ObservableObject {
     struct Entry: Identifiable, Hashable {
-        let id: String           // storageId
+        let id: String           // conversationId
         let title: String
         let updatedAt: Date
         let userId: String
         let isBusy: Bool
     }
 
+    /// 列表加载状态：只有「明确读到未登录」才显示未登录，读取失败要显示原因
+    enum LoadState {
+        case loading
+        case ready
+        case signedOut
+        case failed(String)
+    }
+
     @Published var entries: [Entry] = []
     @Published var selection: Set<String> = []
+    @Published var loadState: LoadState = .loading
     @Published var currentUid: String? = nil
     @Published var currentNickname: String? = nil
     /// 可选目标账号列表（uid != currentUid）
@@ -216,12 +331,14 @@ struct SessionSyncPanelView: View {
             // 列表
             if model.entries.isEmpty {
                 VStack(spacing: 8) {
-                    Text("没有会话可同步")
+                    Text(emptyTitle)
                         .font(.system(size: 13))
                         .foregroundStyle(Self.textSub)
                     Text(model.statusText)
                         .font(.system(size: 11))
                         .foregroundStyle(Self.textMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Self.bgDeep)
@@ -334,12 +451,30 @@ struct SessionSyncPanelView: View {
         )
     }
 
+    private var emptyTitle: String {
+        switch model.loadState {
+        case .loading: return "正在读取会话…"
+        case .signedOut: return "CodeBuddy 当前未登录"
+        case .failed: return "读取会话失败"
+        case .ready: return "没有会话可同步"
+        }
+    }
+
     private var statusLine: String {
-        let nickname = model.currentNickname ?? "未登录"
-        let uidMark = model.currentUid.map { String($0.prefix(8)) } ?? ""
-        return uidMark.isEmpty
-            ? "当前：\(nickname)"
-            : "当前：\(nickname) (\(uidMark))"
+        switch model.loadState {
+        case .loading:
+            return "当前：读取中…"
+        case .signedOut:
+            return "当前：未登录"
+        case .failed(let reason):
+            return "当前：读取失败（\(reason.prefix(24))）"
+        case .ready:
+            let nickname = model.currentNickname ?? "未知账号"
+            let uidMark = model.currentUid.map { String($0.prefix(8)) } ?? ""
+            return uidMark.isEmpty
+                ? "当前：\(nickname)"
+                : "当前：\(nickname) (\(uidMark))"
+        }
     }
 }
 
